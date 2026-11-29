@@ -3,6 +3,7 @@ package mobile.options;
 import options.*;
 
 import mobile.backend.MobileData;
+import mobile.backend.FullScreenScaleMode;
 
 class MobileSettingsSubState extends BaseOptionsMenu
 {
@@ -10,6 +11,15 @@ class MobileSettingsSubState extends BaseOptionsMenu
 	{
 		title = Language.getPhrase('mobile_menu', 'Mobile Settings');
 		rpcTitle = 'Mobile Settings Menu';
+
+		#if mobile
+		var option:Option = new Option('Widescreen',
+			'Fills the whole screen like V-Slice instead of leaving black bars on wide phones.\nIt gets applied when you leave the options menu.',
+			'wideScreen',
+			BOOL);
+		option.onChange = onChangeWideScreen;
+		addOption(option);
+		#end
 
 		var option:Option = new Option('Virtual Pad Alpha',
 			'How transparent should the virtual pad in menus be?',
@@ -61,6 +71,12 @@ class MobileSettingsSubState extends BaseOptionsMenu
 		addOption(option);
 
 		super();
+	}
+
+	function onChangeWideScreen() {
+		// not applied right now so this menu doesn't get resized under your fingers,
+		// FullScreenScaleMode applies it when the next state is created
+		FullScreenScaleMode.preferred = ClientPrefs.data.wideScreen;
 	}
 
 	function onChangePadAlpha() {
