@@ -48,6 +48,11 @@ jobs:
           haxelib git hxcpp https://github.com/haxefoundation/hxcpp e0e0cdcef6f091629b7100735914645b6546b31d
           haxelib list
 
+      - name: Build hxcpp tools
+        run: |
+          cd ~/haxelib/hxcpp/git/tools/hxcpp
+          haxe compile.hxml
+
       - name: Setup Lime for Android
         run: |
           haxelib run lime setup -alias -y
