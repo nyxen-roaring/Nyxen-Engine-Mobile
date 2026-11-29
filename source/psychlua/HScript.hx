@@ -171,6 +171,7 @@ class HScript extends Iris
 		set('Paths', Paths);
 		set('Conductor', Conductor);
 		set('ClientPrefs', ClientPrefs);
+		set('FullScreenScaleMode', mobile.backend.FullScreenScaleMode); // widescreen info + fitBackground()
 		#if ACHIEVEMENTS_ALLOWED
 		set('Achievements', Achievements);
 		#end

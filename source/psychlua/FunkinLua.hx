@@ -124,6 +124,12 @@ class FunkinLua {
 		// Screen stuff
 		set('screenWidth', FlxG.width);
 		set('screenHeight', FlxG.height);
+		// Widescreen: screenWidth is already the extended width, these help mods that were made for 1280x720
+		set('wideScreen', FullScreenScaleMode.active);
+		set('defaultScreenWidth', FlxG.initialWidth);
+		set('defaultScreenHeight', FlxG.initialHeight);
+		set('wideOffsetX', FullScreenScaleMode.centerOffsetX); // add this to the x of something made for 1280 to keep it centered
+		set('wideCutoutX', FullScreenScaleMode.gameCutoutSize.x); // total extra width
 
 
 		// PlayState-only variables
@@ -1224,6 +1230,25 @@ class FunkinLua {
 			}
 			luaTrace("screenCenter: Object " + obj + " doesn't exist!", false, false, FlxColor.RED);
 		});
+		// Makes a sprite cover the whole screen (widescreen safe), keeping its aspect ratio and centering it
+		Lua_helper.add_callback(lua, "fitBackground", function(obj:String, minScale:Float = 1) {
+			var spr:FlxSprite = game.getLuaObject(obj);
+
+			if(spr == null) {
+				var split:Array<String> = obj.split('.');
+				spr = LuaUtils.getObjectDirectly(split[0]);
+				if(split.length > 1) {
+					spr = LuaUtils.getVarInArray(LuaUtils.getPropertyLoop(split), split[split.length-1]);
+				}
+			}
+
+			if(spr != null) {
+				FullScreenScaleMode.fitBackground(spr, minScale);
+				return;
+			}
+			luaTrace("fitBackground: Object " + obj + " doesn't exist!", false, false, FlxColor.RED);
+		});
+		Lua_helper.add_callback(lua, "getWideOffsetX", function() return FullScreenScaleMode.centerOffsetX);
 		Lua_helper.add_callback(lua, "objectsOverlap", function(obj1:String, obj2:String) {
 			var namesArray:Array<String> = [obj1, obj2];
 			var objectsArray:Array<FlxBasic> = [];
