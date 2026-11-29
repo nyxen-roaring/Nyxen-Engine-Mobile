@@ -42,9 +42,7 @@ class AchievementsMenuState extends MusicBeatState
 
 		var menuBG:FlxSprite = new FlxSprite().loadGraphic(Paths.image('menuBGBlue'));
 		menuBG.antialiasing = ClientPrefs.data.antialiasing;
-		menuBG.setGraphicSize(Std.int(menuBG.width * 1.1));
-		menuBG.updateHitbox();
-		menuBG.screenCenter();
+		FullScreenScaleMode.fitBackground(menuBG, 1.1);
 		menuBG.scrollFactor.set();
 		add(menuBG);
 
