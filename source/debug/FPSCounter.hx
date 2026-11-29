@@ -71,7 +71,8 @@ class FPSCounter extends TextField
 
 	public inline function positionFPS(X:Float, Y:Float, ?scale:Float = 1){
 		scaleX = scaleY = #if android (scale > 1 ? scale : 1) #else (scale < 1 ? scale : 1) #end;
-		x = FlxG.game.x + X;
+		// notchSize.x is 0 unless the device cutout was provided (see FullScreenScaleMode.setNotch)
+		x = FlxG.game.x + X + mobile.backend.FullScreenScaleMode.notchSize.x;
 		y = FlxG.game.y + Y;
 	}
 
