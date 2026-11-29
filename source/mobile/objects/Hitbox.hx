@@ -47,7 +47,7 @@ class Hitbox extends MobileInputManager implements IMobileControls
 				add(buttonLeft = createHitbox(0, 0, buttonWidth, FlxG.height, style));
 				add(buttonDown = createHitbox(buttonWidth, 0, buttonWidth, FlxG.height, style));
 				add(buttonUp = createHitbox(buttonWidth * 2, 0, buttonWidth, FlxG.height, style));
-				add(buttonRight = createHitbox(buttonWidth * 3, 0, buttonWidth, FlxG.height, style));
+				add(buttonRight = createHitbox(buttonWidth * 3, 0, FlxG.width - buttonWidth * 3, FlxG.height, style));
 			case EXTRA:
 				var extraPos:String = ClientPrefs.data.hitboxExtraPosition.toLowerCase();
 				switch (extraPos) {
@@ -57,7 +57,7 @@ class Hitbox extends MobileInputManager implements IMobileControls
 						add(buttonLeft = createHitbox(0, buttonY, buttonWidth, buttonHeight * 3, style));
 						add(buttonDown = createHitbox(buttonWidth, buttonY, buttonWidth, buttonHeight * 3, style));
 						add(buttonUp = createHitbox(buttonWidth * 2, buttonY, buttonWidth, buttonHeight * 3, style));
-						add(buttonRight = createHitbox(buttonWidth * 3, buttonY, buttonWidth, buttonHeight * 3, style));
+						add(buttonRight = createHitbox(buttonWidth * 3, buttonY, FlxG.width - buttonWidth * 3, buttonHeight * 3, style));
 						add(buttonExtra = createHitbox(0, extraPos == 'top' ? 0 : buttonHeight * 3, FlxG.width, buttonHeight, style));
 					case 'middle':
 						buttonWidth = Std.int(FlxG.width / 5);
@@ -65,7 +65,7 @@ class Hitbox extends MobileInputManager implements IMobileControls
 						add(buttonDown = createHitbox(buttonWidth, 0, buttonWidth, FlxG.height, style));
 						add(buttonExtra = createHitbox(buttonWidth * 2, 0, buttonWidth, FlxG.height, style));
 						add(buttonUp = createHitbox(buttonWidth * 3, 0, buttonWidth, FlxG.height, style));
-						add(buttonRight = createHitbox(buttonWidth * 4, 0, buttonWidth, FlxG.height, style));
+						add(buttonRight = createHitbox(buttonWidth * 4, 0, FlxG.width - buttonWidth * 4, FlxG.height, style));
 				}
 		}
 	}
