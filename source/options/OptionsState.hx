@@ -58,9 +58,7 @@ class OptionsState extends MusicBeatState
 		var bg:FlxSprite = new FlxSprite().loadGraphic(Paths.image('menuDesat'));
 		bg.antialiasing = ClientPrefs.data.antialiasing;
 		bg.color = 0xFFea71fd;
-		bg.updateHitbox();
-
-		bg.screenCenter();
+		FullScreenScaleMode.fitBackground(bg);
 		add(bg);
 
 		grpOptions = new FlxTypedGroup<Alphabet>();
