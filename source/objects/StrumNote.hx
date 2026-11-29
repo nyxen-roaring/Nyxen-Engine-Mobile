@@ -146,6 +146,7 @@ class StrumNote extends FlxSprite
 		x += Note.swagWidth * noteData;
 		x += 50;
 		x += ((FlxG.width / 2) * player);
+		x += mobile.backend.FullScreenScaleMode.getStrumOffset(player, ClientPrefs.data.middleScroll); // widescreen
 	}
 
 	override function update(elapsed:Float) {

@@ -58,7 +58,10 @@ class VideoSprite extends FlxSpriteGroup {
 			videoSprite.scale.set(FlxG.width / wd, FlxG.height / hg);
 			#end
 			*/
+			// fit INSIDE the screen: on widescreen the video keeps its aspect ratio with black bars on the sides
+			// (the black cover behind it fills the rest) instead of getting cropped on top and bottom
 			videoSprite.setGraphicSize(FlxG.width);
+			if (videoSprite.height > FlxG.height) videoSprite.setGraphicSize(0, FlxG.height);
 			videoSprite.updateHitbox();
 			videoSprite.screenCenter();
 		});
