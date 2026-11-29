@@ -23,6 +23,13 @@ class MusicBeatState extends FlxState
 		return Controls.instance;
 	}
 
+	public function new()
+	{
+		super();
+		// Widescreen: editors go back to 16:9 and the option gets applied BEFORE this state creates its cameras
+		mobile.backend.FullScreenScaleMode.updateForState(this);
+	}
+
 	public var camControls:FlxCamera;
 	public var mobileControls:MobileControls;
 	public function makeControlCam() {

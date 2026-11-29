@@ -10,6 +10,7 @@ import states.TitleState;
 // Add a variable here and it will get automatically saved
 @:structInit class SaveVariables {
 	// mobile stuff
+	public var wideScreen:Bool = true;
 	public var controlMode:String = 'HITBOX';
 	public var padAlpha:Float = 0.6;
 	public var controlAlpha:Float = 0.6;
@@ -202,6 +203,8 @@ class ClientPrefs {
 			if (key != 'gameplaySettings' && Reflect.hasField(FlxG.save.data, key))
 				Reflect.setField(data, key, Reflect.field(FlxG.save.data, key));
 		
+		mobile.backend.FullScreenScaleMode.preferred = data.wideScreen;
+
 		if(Main.fpsVar != null)
 			Main.fpsVar.visible = data.showFPS;
 
