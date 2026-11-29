@@ -43,6 +43,7 @@ import states.PlayState;
 import states.LoadingState;
 
 import mobile.backend.TouchUtil;
+import mobile.backend.FullScreenScaleMode;
 
 #if flxanimate
 import flxanimate.*;

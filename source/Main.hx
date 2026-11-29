@@ -14,6 +14,7 @@ import openfl.display.StageScaleMode;
 import lime.app.Application;
 import states.TitleState;
 import mobile.backend.MobileData;
+import mobile.backend.FullScreenScaleMode;
 
 #if HSCRIPT_ALLOWED
 import crowplexus.iris.Iris;
@@ -161,7 +162,17 @@ class Main extends Sprite
 		Controls.instance = new Controls();
 		ClientPrefs.loadDefaultKeys();
 		#if ACHIEVEMENTS_ALLOWED Achievements.load(); #end
-		addChild(new FlxGame(game.width, game.height, #if COPY_FILES CopyState #else game.initialState #end, game.framerate, game.framerate, game.skipSplash, game.startFullscreen));
+		final flxGame:FlxGame = new FlxGame(game.width, game.height, #if COPY_FILES CopyState #else game.initialState #end, game.framerate, game.framerate, game.skipSplash, game.startFullscreen);
+
+		#if mobile
+		// Widescreen (V-Slice style). It has to be installed before the game is added to the stage,
+		// otherwise the first state would be created with the old 1280x720 size.
+		// FlxG.scaleMode's setter needs a created state, so it's bypassed and the game is measured by hand.
+		@:bypassAccessor FlxG.scaleMode = new FullScreenScaleMode();
+		FlxG.resizeGame(FlxG.stage.stageWidth, FlxG.stage.stageHeight);
+		#end
+
+		addChild(flxGame);
 
 		fpsVar = new FPSCounter(10, 3, 0xFFFFFF);
 		addChild(fpsVar);
@@ -195,10 +206,11 @@ class Main extends Sprite
 		DiscordClient.prepare();
 		#end
 
+		updateFPSPosition();
+
 		// shader coords fix
 		FlxG.signals.gameResized.add(function (w, h) {
-			if (fpsVar != null)
-				fpsVar.positionFPS(10, 3, Math.min(w / FlxG.width, h / FlxG.height));
+			updateFPSPosition(w, h);
 
 		     if (FlxG.cameras != null) {
 			   for (cam in FlxG.cameras.list) {
@@ -213,6 +225,17 @@ class Main extends Sprite
 
 		// Better touch functionality
 		TouchUtil.init();
+	}
+
+	/**
+	 * Keeps the FPS counter in the corner of the game area. With widescreen `FlxG.width` is the extended
+	 * width, so the scale is the same on both axes and the counter also respects the notch if there is one.
+	 */
+	public static function updateFPSPosition(?w:Int, ?h:Int):Void {
+		if (fpsVar == null) return;
+		w ??= FlxG.stage.stageWidth;
+		h ??= FlxG.stage.stageHeight;
+		fpsVar.positionFPS(10, 3, Math.min(w / FlxG.width, h / FlxG.height));
 	}
 
 	static function resetSpriteCache(sprite:Sprite):Void {
