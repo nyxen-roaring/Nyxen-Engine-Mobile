@@ -1,0 +1,3081 @@
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/Main.hx NyxenEngine-Mobile-main/source/Main.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/Main.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/Main.hx	2026-11-26 19:26:39.656168643 +0000
+@@ -14,6 +14,7 @@
+ import lime.app.Application;
+ import states.TitleState;
+ import mobile.backend.MobileData;
++import mobile.backend.FullScreenScaleMode;
+ 
+ #if HSCRIPT_ALLOWED
+ import crowplexus.iris.Iris;
+@@ -161,7 +162,17 @@
+ 		Controls.instance = new Controls();
+ 		ClientPrefs.loadDefaultKeys();
+ 		#if ACHIEVEMENTS_ALLOWED Achievements.load(); #end
+-		addChild(new FlxGame(game.width, game.height, #if COPY_FILES CopyState #else game.initialState #end, game.framerate, game.framerate, game.skipSplash, game.startFullscreen));
++		final flxGame:FlxGame = new FlxGame(game.width, game.height, #if COPY_FILES CopyState #else game.initialState #end, game.framerate, game.framerate, game.skipSplash, game.startFullscreen);
++
++		#if mobile
++		// Widescreen (V-Slice style). It has to be installed before the game is added to the stage,
++		// otherwise the first state would be created with the old 1280x720 size.
++		// FlxG.scaleMode's setter needs a created state, so it's bypassed and the game is measured by hand.
++		@:bypassAccessor FlxG.scaleMode = new FullScreenScaleMode();
++		FlxG.resizeGame(FlxG.stage.stageWidth, FlxG.stage.stageHeight);
++		#end
++
++		addChild(flxGame);
+ 
+ 		fpsVar = new FPSCounter(10, 3, 0xFFFFFF);
+ 		addChild(fpsVar);
+@@ -195,10 +206,11 @@
+ 		DiscordClient.prepare();
+ 		#end
+ 
++		updateFPSPosition();
++
+ 		// shader coords fix
+ 		FlxG.signals.gameResized.add(function (w, h) {
+-			if (fpsVar != null)
+-				fpsVar.positionFPS(10, 3, Math.min(w / FlxG.width, h / FlxG.height));
++			updateFPSPosition(w, h);
+ 
+ 		     if (FlxG.cameras != null) {
+ 			   for (cam in FlxG.cameras.list) {
+@@ -215,6 +227,17 @@
+ 		TouchUtil.init();
+ 	}
+ 
++	/**
++	 * Keeps the FPS counter in the corner of the game area. With widescreen `FlxG.width` is the extended
++	 * width, so the scale is the same on both axes and the counter also respects the notch if there is one.
++	 */
++	public static function updateFPSPosition(?w:Int, ?h:Int):Void {
++		if (fpsVar == null) return;
++		w ??= FlxG.stage.stageWidth;
++		h ??= FlxG.stage.stageHeight;
++		fpsVar.positionFPS(10, 3, Math.min(w / FlxG.width, h / FlxG.height));
++	}
++
+ 	static function resetSpriteCache(sprite:Sprite):Void {
+ 		@:privateAccess {
+ 		        sprite.__cacheBitmap = null;
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/backend/ClientPrefs.hx NyxenEngine-Mobile-main/source/backend/ClientPrefs.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/backend/ClientPrefs.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/backend/ClientPrefs.hx	2026-12-04 06:08:45.590719210 +0000
+@@ -10,6 +10,8 @@
+ // Add a variable here and it will get automatically saved
+ @:structInit class SaveVariables {
+ 	// mobile stuff
++	public var wideScreen:Bool = true;
++	public var nyxFreeplay:Bool = true;
+ 	public var controlMode:String = 'HITBOX';
+ 	public var padAlpha:Float = 0.6;
+ 	public var controlAlpha:Float = 0.6;
+@@ -202,6 +204,8 @@
+ 			if (key != 'gameplaySettings' && Reflect.hasField(FlxG.save.data, key))
+ 				Reflect.setField(data, key, Reflect.field(FlxG.save.data, key));
+ 		
++		mobile.backend.FullScreenScaleMode.preferred = data.wideScreen;
++
+ 		if(Main.fpsVar != null)
+ 			Main.fpsVar.visible = data.showFPS;
+ 
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/backend/MusicBeatState.hx NyxenEngine-Mobile-main/source/backend/MusicBeatState.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/backend/MusicBeatState.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/backend/MusicBeatState.hx	2026-11-26 19:26:31.392197675 +0000
+@@ -23,6 +23,13 @@
+ 		return Controls.instance;
+ 	}
+ 
++	public function new()
++	{
++		super();
++		// Widescreen: editors go back to 16:9 and the option gets applied BEFORE this state creates its cameras
++		mobile.backend.FullScreenScaleMode.updateForState(this);
++	}
++
+ 	public var camControls:FlxCamera;
+ 	public var mobileControls:MobileControls;
+ 	public function makeControlCam() {
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/backend/NyxFreeplayData.hx NyxenEngine-Mobile-main/source/backend/NyxFreeplayData.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/backend/NyxFreeplayData.hx	1970-01-01 00:00:00.000000000 +0000
++++ NyxenEngine-Mobile-main/source/backend/NyxFreeplayData.hx	2026-12-04 06:09:16.032083197 +0000
+@@ -0,0 +1,367 @@
++package backend;
++
++import backend.WeekData;
++import states.StoryMenuState;
++import haxe.Json;
++
++/**
++ * A "mix" is another version of the same song (V-Slice style "Pico Mix").
++ * It's declared in `data/<song>/mixes.json`, for example:
++ *
++ * {
++ *   "mixes": [
++ *     { "id": "pico", "name": "Pico Mix", "suffix": "-pico", "player": "pico-playable", "icon": "pico" }
++ *   ]
++ * }
++ *
++ * The chart of the mix is `data/<song>/<song><suffix>.json` (and `<song><suffix>-<difficulty>.json`),
++ * so for `bopeebo` + `-pico` it would be `bopeebo-pico.json` / `bopeebo-pico-hard.json`.
++ * If that chart has its own "song" field, its audio can live in another folder too.
++ */
++typedef NyxMix =
++{
++	var id:String;
++	var name:String;
++	var suffix:String;
++	@:optional var player:String; // character forced for this mix (the player can still override it)
++	@:optional var icon:String; // icon shown for this mix
++}
++
++/** A character that can be picked in the freeplay. */
++class NyxPlayable
++{
++	public var name:String;
++	public var icon:String;
++	public var color:Int;
++
++	public function new(name:String, icon:String, color:Int)
++	{
++		this.name = name;
++		this.icon = icon;
++		this.color = color;
++	}
++}
++
++/** One row of the freeplay list: a song or a separator (week / mod). */
++class NyxEntry
++{
++	public static inline var SONG:Int = 0;
++	public static inline var WEEK:Int = 1;
++	public static inline var MOD:Int = 2;
++
++	public var kind:Int = SONG;
++	public var label:String = '';
++	public var songName:String = '';
++	public var week:Int = 0; // index in WeekData.weeksList
++	public var weekLabel:String = '';
++	public var folder:String = ''; // mod folder ('' = base game)
++	public var modLabel:String = '';
++	public var icon:String = 'face';
++	public var color:Int = 0xFF00E5FF;
++	public var mixes:Array<NyxMix> = [];
++	public var mixIndex:Int = 0; // 0 = original, 1... = mixes[mixIndex - 1]
++	public var lastDifficulty:String = null;
++
++	public function new() {}
++
++	public var selectable(get, never):Bool;
++
++	inline function get_selectable():Bool
++		return kind == SONG;
++
++	public function currentMix():NyxMix
++		return (mixIndex > 0 && mixIndex <= mixes.length) ? mixes[mixIndex - 1] : null;
++
++	/** Name used to find the chart files: `bopeebo` or `bopeebo-pico`. */
++	public function chartName():String
++	{
++		var mix:NyxMix = currentMix();
++		return Paths.formatToSongPath(songName) + (mix != null ? mix.suffix : '');
++	}
++
++	/** Key used to save the score (every mix has its own score). */
++	public function scoreKey():String
++		return chartName();
++
++	public function iconName():String
++	{
++		var mix:NyxMix = currentMix();
++		return (mix != null && mix.icon != null && mix.icon.length > 0) ? mix.icon : icon;
++	}
++
++	public function mixName():String
++	{
++		var mix:NyxMix = currentMix();
++		return mix != null ? mix.name : 'ORIGINAL';
++	}
++}
++
++class NyxFreeplayData
++{
++	public static inline var BASE_LABEL:String = 'BASE GAME';
++
++	static var playableCache:Map<String, Array<NyxPlayable>> = [];
++
++	/**
++	 * Builds the list: base game first, then every mod, and inside each one a separator per week.
++	 * If the base game has no weeks, the list just starts with the mods.
++	 */
++	public static function buildEntries():Array<NyxEntry>
++	{
++		playableCache.clear();
++		WeekData.reloadWeekFiles(false);
++
++		var entries:Array<NyxEntry> = [];
++
++		// folders in order of appearance, base game ('') always first
++		var folders:Array<String> = [];
++		for (weekName in WeekData.weeksList)
++		{
++			var week:WeekData = WeekData.weeksLoaded.get(weekName);
++			if (week == null) continue;
++			var f:String = (week.folder != null) ? week.folder : '';
++			if (!folders.contains(f)) folders.push(f);
++		}
++		if (folders.contains(''))
++		{
++			folders.remove('');
++			folders.insert(0, '');
++		}
++
++		var lastMod:String = Mods.currentModDirectory;
++		var showModHeaders:Bool = folders.length > 1 || (folders.length == 1 && folders[0] != '');
++
++		for (folder in folders)
++		{
++			var modLabel:String = getModLabel(folder);
++			var addedModHeader:Bool = false;
++
++			for (i in 0...WeekData.weeksList.length)
++			{
++				var week:WeekData = WeekData.weeksLoaded.get(WeekData.weeksList[i]);
++				if (week == null) continue;
++				var weekFolder:String = (week.folder != null) ? week.folder : '';
++				if (weekFolder != folder) continue;
++				if (weekIsLocked(week)) continue;
++				if (week.songs == null || week.songs.length < 1) continue;
++
++				if (showModHeaders && !addedModHeader)
++				{
++					var header:NyxEntry = new NyxEntry();
++					header.kind = NyxEntry.MOD;
++					header.label = modLabel;
++					header.folder = folder;
++					header.modLabel = modLabel;
++					entries.push(header);
++					addedModHeader = true;
++				}
++
++				var weekLabel:String = (week.weekName != null && week.weekName.length > 0) ? week.weekName : WeekData.weeksList[i];
++
++				var weekHeader:NyxEntry = new NyxEntry();
++				weekHeader.kind = NyxEntry.WEEK;
++				weekHeader.label = weekLabel;
++				weekHeader.weekLabel = weekLabel;
++				weekHeader.week = i;
++				weekHeader.folder = folder;
++				weekHeader.modLabel = modLabel;
++				entries.push(weekHeader);
++
++				Mods.currentModDirectory = folder;
++				for (song in week.songs)
++				{
++					var colors:Array<Int> = song[2];
++					if (colors == null || colors.length < 3) colors = [146, 113, 253];
++
++					var entry:NyxEntry = new NyxEntry();
++					entry.kind = NyxEntry.SONG;
++					entry.songName = song[0];
++					entry.label = song[0];
++					entry.icon = song[1];
++					entry.color = FlxColor.fromRGB(colors[0], colors[1], colors[2]);
++					entry.week = i;
++					entry.weekLabel = weekLabel;
++					entry.folder = folder;
++					entry.modLabel = modLabel;
++					entry.mixes = loadMixes(song[0]);
++					entries.push(entry);
++				}
++			}
++		}
++
++		Mods.currentModDirectory = lastMod;
++		return entries;
++	}
++
++	static function weekIsLocked(week:WeekData):Bool
++	{
++		return (!week.startUnlocked
++			&& week.weekBefore != null
++			&& week.weekBefore.length > 0
++			&& (!StoryMenuState.weekCompleted.exists(week.weekBefore) || !StoryMenuState.weekCompleted.get(week.weekBefore)));
++	}
++
++	public static function getModLabel(folder:String):String
++	{
++		if (folder == null || folder.length < 1) return BASE_LABEL;
++		var name:String = folder;
++		try
++		{
++			var pack:Dynamic = Mods.getPack(folder);
++			if (pack != null && pack.name != null && Std.string(pack.name).length > 0) name = Std.string(pack.name);
++		}
++		catch (e:Dynamic) {}
++		return name;
++	}
++
++	// ------------------------------------------------------------------------------------------
++	// Mixes
++	// ------------------------------------------------------------------------------------------
++
++	/** Needs `Mods.currentModDirectory` to be the folder of the song. */
++	static function loadMixes(songName:String):Array<NyxMix>
++	{
++		var out:Array<NyxMix> = [];
++		var raw:String = null;
++		try
++		{
++			raw = Paths.getTextFromFile('data/' + Paths.formatToSongPath(songName) + '/mixes.json');
++		}
++		catch (e:Dynamic) {}
++		if (raw == null || raw.length < 2) return out;
++
++		try
++		{
++			var data:Dynamic = Json.parse(raw);
++			var list:Array<Dynamic> = Std.isOfType(data, Array) ? data : (data.mixes != null ? data.mixes : []);
++			for (m in list)
++			{
++				if (m == null || m.suffix == null) continue;
++
++				var suffix:String = Std.string(m.suffix);
++				if (!suffix.startsWith('-')) suffix = '-' + suffix;
++
++				var mix:NyxMix = {
++					id: (m.id != null) ? Std.string(m.id) : suffix.substr(1),
++					name: (m.name != null) ? Std.string(m.name) : suffix.substr(1).toUpperCase(),
++					suffix: suffix,
++					player: (m.player != null) ? Std.string(m.player) : null,
++					icon: (m.icon != null) ? Std.string(m.icon) : null
++				};
++				out.push(mix);
++			}
++		}
++		catch (e:Dynamic)
++		{
++			trace('Error reading mixes.json of "$songName": $e');
++		}
++		return out;
++	}
++
++	// ------------------------------------------------------------------------------------------
++	// Playable characters
++	// ------------------------------------------------------------------------------------------
++
++	/**
++	 * Characters the player can use in a song of `modFolder`: the base game ones, the global mods,
++	 * the main `mods/characters` folder and the folder of that mod.
++	 *
++	 * A character is playable if its json has `"playable": true`, or `"_editor_isPlayer": true`
++	 * (what the Character Editor saves when it's made as a player), or if it's `bf`.
++	 * `"playable": false` hides it. Game over / holding variants are ignored unless they say `"playable": true`.
++	 */
++	public static function getPlayable(modFolder:String):Array<NyxPlayable>
++	{
++		if (modFolder == null) modFolder = '';
++		if (playableCache.exists(modFolder)) return playableCache.get(modFolder);
++
++		var out:Array<NyxPlayable> = [];
++
++		#if MODS_ALLOWED
++		var lastMod:String = Mods.currentModDirectory;
++		Mods.currentModDirectory = modFolder;
++
++		var names:Array<String> = [];
++		var dirs:Array<String> = Mods.directoriesWithFile(Paths.getSharedPath(), 'characters/');
++		for (dir in dirs)
++		{
++			if (!FileSystem.exists(dir) || !FileSystem.isDirectory(dir)) continue;
++			for (file in FileSystem.readDirectory(dir))
++			{
++				if (!file.toLowerCase().endsWith('.json')) continue;
++
++				var name:String = file.substr(0, file.length - 5);
++				if (names.contains(name)) continue;
++				names.push(name);
++
++				var info:NyxPlayable = readPlayable(haxe.io.Path.join([dir, file]), name);
++				if (info != null) out.push(info);
++			}
++		}
++
++		Mods.currentModDirectory = lastMod;
++		#end
++
++		// bf must always exist
++		var hasBf:Bool = false;
++		for (c in out)
++			if (c.name == 'bf') hasBf = true;
++		if (!hasBf) out.insert(0, new NyxPlayable('bf', 'bf', 0xFF31B0D1));
++
++		out.sort(function(a:NyxPlayable, b:NyxPlayable)
++		{
++			if (a.name == 'bf') return -1;
++			if (b.name == 'bf') return 1;
++			return (a.name.toLowerCase() < b.name.toLowerCase()) ? -1 : 1;
++		});
++
++		playableCache.set(modFolder, out);
++		return out;
++	}
++
++	public static function isPlayable(name:String, modFolder:String):Bool
++	{
++		if (name == null) return false;
++		for (c in getPlayable(modFolder))
++			if (c.name == name) return true;
++		return false;
++	}
++
++	public static function findPlayable(name:String, modFolder:String):NyxPlayable
++	{
++		if (name == null) return null;
++		for (c in getPlayable(modFolder))
++			if (c.name == name) return c;
++		return null;
++	}
++
++	#if MODS_ALLOWED
++	static function readPlayable(path:String, name:String):NyxPlayable
++	{
++		try
++		{
++			var json:Dynamic = Json.parse(File.getContent(path));
++
++			var explicit:Bool = Reflect.hasField(json, 'playable');
++			var playable:Bool = explicit ? (json.playable == true) : (json._editor_isPlayer == true);
++			if (name == 'bf' && !explicit) playable = true;
++			if (!playable) return null;
++
++			if (!explicit)
++			{
++				var lower:String = name.toLowerCase();
++				if (lower.contains('dead') || lower.contains('death') || lower.contains('holding')) return null;
++			}
++
++			var icon:String = (json.healthicon != null && Std.string(json.healthicon).length > 0) ? Std.string(json.healthicon) : name;
++			var color:Int = 0xFF00E5FF;
++			var c:Array<Int> = json.healthbar_colors;
++			if (c != null && c.length > 2) color = FlxColor.fromRGB(c[0], c[1], c[2]);
++
++			return new NyxPlayable(name, icon, color);
++		}
++		catch (e:Dynamic) {}
++		return null;
++	}
++	#end
++}
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/backend/Song.hx NyxenEngine-Mobile-main/source/backend/Song.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/backend/Song.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/backend/Song.hx	2026-12-04 06:08:45.588171482 +0000
+@@ -121,11 +121,14 @@
+ 
+ 	public static var chartPath:String;
+ 	public static var loadedSongName:String;
++	/** Optional key used ONLY to save the score (Nyx Freeplay mixes). null = use loadedSongName. */
++	public static var scoreKey:String = null;
+ 	public static function loadFromJson(jsonInput:String, ?folder:String):SwagSong
+ 	{
+ 		if(folder == null) folder = jsonInput;
+ 		PlayState.SONG = getChart(jsonInput, folder);
+ 		loadedSongName = folder;
++		scoreKey = null;
+ 		chartPath = _lastPath;
+ 		#if windows
+ 		// prevent any saving errors by fixing the path on Windows (being the only OS to ever use backslashes instead of forward slashes for paths)
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/debug/FPSCounter.hx NyxenEngine-Mobile-main/source/debug/FPSCounter.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/debug/FPSCounter.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/debug/FPSCounter.hx	2026-11-26 19:26:31.391423275 +0000
+@@ -71,7 +71,8 @@
+ 
+ 	public inline function positionFPS(X:Float, Y:Float, ?scale:Float = 1){
+ 		scaleX = scaleY = #if android (scale > 1 ? scale : 1) #else (scale < 1 ? scale : 1) #end;
+-		x = FlxG.game.x + X;
++		// notchSize.x is 0 unless the device cutout was provided (see FullScreenScaleMode.setNotch)
++		x = FlxG.game.x + X + mobile.backend.FullScreenScaleMode.notchSize.x;
+ 		y = FlxG.game.y + Y;
+ 	}
+ 
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/import.hx NyxenEngine-Mobile-main/source/import.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/import.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/import.hx	2026-11-26 19:27:38.467876364 +0000
+@@ -43,6 +43,7 @@
+ import states.LoadingState;
+ 
+ import mobile.backend.TouchUtil;
++import mobile.backend.FullScreenScaleMode;
+ 
+ #if flxanimate
+ import flxanimate.*;
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/mobile/backend/FullScreenScaleMode.hx NyxenEngine-Mobile-main/source/mobile/backend/FullScreenScaleMode.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/mobile/backend/FullScreenScaleMode.hx	1970-01-01 00:00:00.000000000 +0000
++++ NyxenEngine-Mobile-main/source/mobile/backend/FullScreenScaleMode.hx	2026-11-26 19:26:23.334072421 +0000
+@@ -0,0 +1,337 @@
++package mobile.backend;
++
++import flixel.FlxG;
++import flixel.FlxSprite;
++import flixel.math.FlxPoint;
++import flixel.system.scaleModes.BaseScaleMode;
++import flixel.util.FlxAxes;
++
++using StringTools;
++
++/**
++ * Widescreen scale mode, based on the `FullScreenScaleMode` from V-Slice (FNF mobile).
++ *
++ * Instead of letterboxing the 1280x720 game, it keeps the height at 720 and EXTENDS the
++ * width (`FlxG.width`) to match the screen, up to `maxAspectRatio` (20:9 by default, so 1600x720).
++ * Anything wider than that gets centered black bars.
++ *
++ * Because `FlxG.width` changes, everything that already uses `FlxG.width` (cameras, hitbox, menus,
++ * Lua `screenWidth`...) adapts by itself. The rest of the engine can use:
++ *  - `FullScreenScaleMode.gameCutoutSize.x`  -> extra width (in game pixels) compared to 16:9
++ *  - `FullScreenScaleMode.centerOffsetX`     -> offset to center a layout designed for 1280px
++ *  - `FullScreenScaleMode.fitBackground()`   -> make a background cover the whole screen
++ *  - `FullScreenScaleMode.getStrumOffset()`  -> strumline offset (same idea as V-Slice)
++ *
++ * Only active on mobile and only when the screen is wider than 16:9. On every other case it
++ * behaves like the regular RatioScaleMode (centered 16:9 with black bars).
++ */
++class FullScreenScaleMode extends BaseScaleMode
++{
++	/** Maximum aspect ratio the game will stretch to (width, height). */
++	public static var maxAspectRatio:FlxPoint = FlxPoint.get(20, 9);
++
++	/** Extra width compared to 16:9, in DEVICE pixels. */
++	public static var cutoutSize:FlxPoint = FlxPoint.get(0, 0);
++
++	/** Extra width compared to 16:9, in GAME pixels (`FlxG.width - FlxG.initialWidth`). */
++	public static var gameCutoutSize:FlxPoint = FlxPoint.get(0, 0);
++
++	/** Notch/cutout of the device in device pixels (only if you feed it with `setNotch`). */
++	public static var notchPosition:FlxPoint = FlxPoint.get(0, 0);
++	public static var notchSize:FlxPoint = FlxPoint.get(0, 0);
++
++	/** Notch/cutout in game pixels. */
++	public static var gameNotchPosition:FlxPoint = FlxPoint.get(0, 0);
++	public static var gameNotchSize:FlxPoint = FlxPoint.get(0, 0);
++
++	/** Size of the screen in device pixels. */
++	public static var logicalSize:FlxPoint = FlxPoint.get(0, 0);
++
++	/** `FlxG.width / FlxG.width` of the 16:9 base and of the real screen. */
++	public static var gameRatio:Float = -1;
++	public static var screenRatio:Float = -1;
++
++	/** How much wider the game is compared to the original size (1 = 16:9). */
++	public static var wideScale:FlxPoint = FlxPoint.get(1, 1);
++
++	/** Axis on which the screen is bigger than 16:9. */
++	public static var ratioAxis:FlxAxes = FlxAxes.X;
++
++	public static var instance:FullScreenScaleMode = null;
++
++	/** What the player chose in the options (`ClientPrefs.data.wideScreen`). Applied on the next state. */
++	public static var preferred:Bool = true;
++
++	/** `true` while the current state asked for plain 16:9 (editors). */
++	public static var restricted(default, null):Bool = false;
++
++	/** `true` while the game is really being extended (read only). */
++	public static var active(default, null):Bool = false;
++
++	/** States that must always be 16:9. Prefixes match the full class name. */
++	public static var restrictedPrefixes:Array<String> = ['states.editors.'];
++	public static var restrictedExceptions:Array<String> = ['states.editors.MasterEditorMenu'];
++	/** Add full class names here (for example from a script) to force 16:9 on them. */
++	public static var restrictedStates:Array<String> = [];
++
++	/** Offset needed to center something that was designed for a 1280px wide screen. */
++	public static var centerOffsetX(get, never):Float;
++
++	static var rawNotchPosition:FlxPoint = FlxPoint.get(0, 0);
++	static var rawNotchSize:FlxPoint = FlxPoint.get(0, 0);
++
++	public function new(?startPreferred:Bool)
++	{
++		super();
++		instance = this;
++		preferred = startPreferred ?? readSavedPreference();
++	}
++
++	static function readSavedPreference():Bool
++	{
++		if (FlxG.save != null && FlxG.save.data != null && Reflect.hasField(FlxG.save.data, 'wideScreen'))
++			return FlxG.save.data.wideScreen == true;
++		return true;
++	}
++
++	static inline function wantsWide():Bool
++	{
++		#if mobile
++		return preferred && !restricted;
++		#else
++		return false;
++		#end
++	}
++
++	// ------------------------------------------------------------------------------------------
++	// Scale mode
++	// ------------------------------------------------------------------------------------------
++
++	override public function onMeasure(Width:Int, Height:Int):Void
++	{
++		final oldWidth:Int = FlxG.width;
++		final oldHeight:Int = FlxG.height;
++
++		// always start from the original size, same thing BaseScaleMode does
++		untyped FlxG.width = FlxG.initialWidth;
++		untyped FlxG.height = FlxG.initialHeight;
++
++		wideScale.set(1, 1);
++		cutoutSize.set(0, 0);
++		gameCutoutSize.set(0, 0);
++
++		updateGameSize(Width, Height);
++		updateDeviceSize(Width, Height);
++		updateScaleOffset();
++		adjustGameSize();
++		updateNotch();
++		updateGamePosition();
++
++		resizeCameras(oldWidth, oldHeight);
++	}
++
++	override function updateGameSize(Width:Int, Height:Int):Void
++	{
++		gameRatio = FlxG.width / FlxG.height;
++		screenRatio = Width / Height;
++		ratioAxis = screenRatio < gameRatio ? FlxAxes.Y : FlxAxes.X;
++
++		logicalSize.set(Width, Height);
++		active = wantsWide() && ratioAxis == FlxAxes.X;
++
++		if (ratioAxis == FlxAxes.Y)
++		{
++			gameSize.x = Width;
++			logicalSize.y = Math.ceil(gameSize.x / gameRatio);
++			gameSize.y = logicalSize.y;
++		}
++		else
++		{
++			gameSize.y = Height;
++			logicalSize.x = Math.ceil(gameSize.y * gameRatio);
++			gameSize.x = active ? Width : logicalSize.x;
++		}
++	}
++
++	override function updateScaleOffset():Void
++	{
++		// the scale always comes from the 16:9 area, so a wider FlxG.width doesn't shrink the game
++		final s:Float = (ratioAxis == FlxAxes.X) ? (logicalSize.y / FlxG.initialHeight) : (logicalSize.x / FlxG.initialWidth);
++		scale.set(s, s);
++		updateOffsetX();
++		updateOffsetY();
++	}
++
++	override function updateOffsetX():Void
++	{
++		offset.x = Math.ceil((deviceSize.x - gameSize.x) * 0.5);
++	}
++
++	override function updateOffsetY():Void
++	{
++		offset.y = Math.ceil((deviceSize.y - gameSize.y) * 0.5);
++	}
++
++	/** Extends `FlxG.width` so it fills the screen (clamped to `maxAspectRatio`). */
++	function adjustGameSize():Void
++	{
++		if (!active)
++			return;
++
++		var gameWidth:Float = gameSize.x / scale.x;
++		final maxWidth:Float = FlxG.initialHeight * (maxAspectRatio.x / maxAspectRatio.y);
++		if (gameWidth > maxWidth)
++		{
++			gameWidth = maxWidth;
++			gameSize.x = gameWidth * scale.x; // bars on both sides
++		}
++
++		final wideWidth:Int = Math.ceil(gameWidth - 0.01);
++		if (wideWidth <= FlxG.initialWidth)
++			return; // plain 16:9 screen, nothing to extend
++
++		untyped FlxG.width = wideWidth;
++		wideScale.x = FlxG.width / FlxG.initialWidth;
++		gameCutoutSize.set(FlxG.width - FlxG.initialWidth, 0);
++		cutoutSize.set(gameCutoutSize.x * scale.x, 0);
++		updateOffsetX();
++	}
++
++	function updateNotch():Void
++	{
++		if (!active)
++		{
++			notchPosition.set(0, 0);
++			notchSize.set(0, 0);
++			gameNotchPosition.set(0, 0);
++			gameNotchSize.set(0, 0);
++			return;
++		}
++
++		notchPosition.copyFrom(rawNotchPosition);
++		notchSize.copyFrom(rawNotchSize);
++		gameNotchPosition.set(notchPosition.x / scale.x, notchPosition.y / scale.y);
++		gameNotchSize.set(notchSize.x / scale.x, notchSize.y / scale.y);
++	}
++
++	/**
++	 * Cameras keep the size they were created with, so the full screen ones
++	 * are resized when `FlxG.width` changes (new cameras already use the new size).
++	 */
++	function resizeCameras(oldWidth:Int, oldHeight:Int):Void
++	{
++		if (FlxG.cameras == null || (FlxG.width == oldWidth && FlxG.height == oldHeight))
++			return;
++
++		for (cam in FlxG.cameras.list)
++		{
++			if (cam != null && cam.width == oldWidth && cam.height == oldHeight)
++			{
++				cam.width = FlxG.width;
++				cam.height = FlxG.height;
++			}
++		}
++	}
++
++	// ------------------------------------------------------------------------------------------
++	// Runtime control
++	// ------------------------------------------------------------------------------------------
++
++	/** Re-measures the game with the current screen size and notifies everything that listens to resizes. */
++	public static function remeasure():Void
++	{
++		if (instance == null || FlxG.game == null || FlxG.scaleMode != instance)
++			return;
++
++		final w:Int = FlxG.stage.stageWidth;
++		final h:Int = FlxG.stage.stageHeight;
++		FlxG.resizeGame(w, h);
++
++		for (cam in FlxG.cameras.list)
++		{
++			if (cam != null)
++				cam.onResize();
++		}
++		FlxG.signals.gameResized.dispatch(w, h);
++	}
++
++	/**
++	 * Called by every `MusicBeatState` when it's created (before its cameras exist),
++	 * so editors can go back to 16:9 and the option from the menu gets applied.
++	 */
++	public static function updateForState(state:Dynamic):Void
++	{
++		if (instance == null)
++			return;
++
++		restricted = isRestricted(Type.getClassName(Type.getClass(state)));
++
++		final shouldBeActive:Bool = wantsWide() && ratioAxis == FlxAxes.X;
++		if (shouldBeActive != active)
++			remeasure();
++	}
++
++	static function isRestricted(className:String):Bool
++	{
++		if (restrictedStates.contains(className))
++			return true;
++		if (restrictedExceptions.contains(className))
++			return false;
++		for (prefix in restrictedPrefixes)
++		{
++			if (className.startsWith(prefix))
++				return true;
++		}
++		return false;
++	}
++
++	/** Feed the real screen cutout here (device pixels) if your platform can provide it. */
++	public static function setNotch(x:Float, y:Float, width:Float, height:Float):Void
++	{
++		rawNotchPosition.set(x, y);
++		rawNotchSize.set(width, height);
++		remeasure();
++	}
++
++	// ------------------------------------------------------------------------------------------
++	// Helpers for the rest of the engine / scripts
++	// ------------------------------------------------------------------------------------------
++
++	static function get_centerOffsetX():Float
++	{
++		return (FlxG.width - FlxG.initialWidth) / 2;
++	}
++
++	/**
++	 * Makes a background cover the whole screen (keeps aspect ratio) and centers it.
++	 * @param minScale never go below this scale (the menus use 1.175 for their parallax)
++	 */
++	public static function fitBackground(spr:FlxSprite, minScale:Float = 1):FlxSprite
++	{
++		if (spr == null || spr.frameWidth <= 0 || spr.frameHeight <= 0)
++			return spr;
++
++		final cover:Float = Math.max(FlxG.width / spr.frameWidth, FlxG.height / spr.frameHeight);
++		final s:Float = Math.max(minScale, cover);
++		spr.scale.set(s, s);
++		spr.updateHitbox();
++		spr.screenCenter();
++		return spr;
++	}
++
++	/**
++	 * Extra X offset for the strumlines (same proportions V-Slice uses: opponent 0.4, player 0.2 of the
++	 * cutout) so both sides keep a similar margin from the screen edges. Middlescroll only
++	 * moves the opponent lanes a bit so they stay symmetrical.
++	 */
++	public static function getStrumOffset(player:Int, middleScroll:Bool):Float
++	{
++		if (!active)
++			return 0;
++
++		final cutout:Float = gameCutoutSize.x;
++		if (middleScroll)
++			return player == 1 ? 0 : cutout * 0.25;
++		return player == 1 ? cutout * 0.2 : cutout * 0.4;
++	}
++}
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/mobile/backend/MobileData.hx NyxenEngine-Mobile-main/source/mobile/backend/MobileData.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/mobile/backend/MobileData.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/mobile/backend/MobileData.hx	2026-11-26 19:27:00.641573201 +0000
+@@ -48,35 +48,50 @@
+ 		for (button in [virtualPad.buttonLeft, virtualPad.buttonDown, virtualPad.buttonUp, virtualPad.buttonRight, virtualPad.buttonExtra]) {
+ 			save.data.customPad.push([button.x, button.y]);
+ 		}
++		// width of the screen when it was saved, so it can be adapted if the screen size changes (widescreen on/off)
++		save.data.customPadWidth = FlxG.width;
+ 		save.flush();
+ 	}
+ 
+ 	public static function loadCustomPad(virtualPad:VirtualPad) {
+ 		if (save.data.customPad == null) resetCustomPad();
+ 
++		// Buttons placed on the right half stay glued to the right edge when the width changes,
++		// and the ones on the left half stay glued to the left edge.
++		var savedWidth:Float = save.data.customPadWidth ?? FlxG.initialWidth;
++		var widthDiff:Float = FlxG.width - savedWidth;
++
+ 		for (i => button in [virtualPad.buttonLeft, virtualPad.buttonDown, virtualPad.buttonUp, virtualPad.buttonRight, virtualPad.buttonExtra]) {
+ 			if (save.data.customPad[i] == null || save.data.customPad[i].length < 1) {
+ 				save.data.customPad[i] = getDefaultPadPosition(i);
+ 				save.flush();
+ 			}
+ 			button.x = save.data.customPad[i][0];
++			if (widthDiff != 0 && button.x + button.width / 2 > savedWidth / 2) button.x += widthDiff;
+ 			if (save.data.customPad[i][1] != null) button.y = save.data.customPad[i][1];
+ 		}
++
++		if (widthDiff != 0) {
++			save.data.customPadWidth = FlxG.width;
++			saveCustomPad(virtualPad); // keep the adapted positions
++		}
+ 	}
+ 
+ 	public static function resetCustomPad() {
+ 		// LEFT_FULL + EXTRA default position
+ 		save.data.customPad = [for (i in 0...5) getDefaultPadPosition(i)];
++		save.data.customPadWidth = FlxG.width;
+ 		save.flush();
+ 	}
+ 
+ 	public static function getDefaultPadPosition(index:Int):Array<Float> {
++		final notch:Float = FullScreenScaleMode.gameNotchSize.x; // 0 unless the device cutout was provided
+ 		return switch(index) {
+-			case 0: [0, FlxG.height - 220];
+-			case 1: [98, FlxG.height - 124];
+-			case 2: [98, FlxG.height - 315];
+-			case 3: [196, FlxG.height - 220];
+-			case 4: [FlxG.width - 225, FlxG.height - 215];
++			case 0: [notch, FlxG.height - 220];
++			case 1: [98 + notch, FlxG.height - 124];
++			case 2: [98 + notch, FlxG.height - 315];
++			case 3: [196 + notch, FlxG.height - 220];
++			case 4: [FlxG.width - 225 - notch, FlxG.height - 215];
+ 			default: [0, 0];
+ 		}
+ 	}
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/mobile/objects/Hitbox.hx NyxenEngine-Mobile-main/source/mobile/objects/Hitbox.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/mobile/objects/Hitbox.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/mobile/objects/Hitbox.hx	2026-11-26 19:26:54.736262270 +0000
+@@ -47,7 +47,7 @@
+ 				add(buttonLeft = createHitbox(0, 0, buttonWidth, FlxG.height, style));
+ 				add(buttonDown = createHitbox(buttonWidth, 0, buttonWidth, FlxG.height, style));
+ 				add(buttonUp = createHitbox(buttonWidth * 2, 0, buttonWidth, FlxG.height, style));
+-				add(buttonRight = createHitbox(buttonWidth * 3, 0, buttonWidth, FlxG.height, style));
++				add(buttonRight = createHitbox(buttonWidth * 3, 0, FlxG.width - buttonWidth * 3, FlxG.height, style));
+ 			case EXTRA:
+ 				var extraPos:String = ClientPrefs.data.hitboxExtraPosition.toLowerCase();
+ 				switch (extraPos) {
+@@ -57,7 +57,7 @@
+ 						add(buttonLeft = createHitbox(0, buttonY, buttonWidth, buttonHeight * 3, style));
+ 						add(buttonDown = createHitbox(buttonWidth, buttonY, buttonWidth, buttonHeight * 3, style));
+ 						add(buttonUp = createHitbox(buttonWidth * 2, buttonY, buttonWidth, buttonHeight * 3, style));
+-						add(buttonRight = createHitbox(buttonWidth * 3, buttonY, buttonWidth, buttonHeight * 3, style));
++						add(buttonRight = createHitbox(buttonWidth * 3, buttonY, FlxG.width - buttonWidth * 3, buttonHeight * 3, style));
+ 						add(buttonExtra = createHitbox(0, extraPos == 'top' ? 0 : buttonHeight * 3, FlxG.width, buttonHeight, style));
+ 					case 'middle':
+ 						buttonWidth = Std.int(FlxG.width / 5);
+@@ -65,7 +65,7 @@
+ 						add(buttonDown = createHitbox(buttonWidth, 0, buttonWidth, FlxG.height, style));
+ 						add(buttonExtra = createHitbox(buttonWidth * 2, 0, buttonWidth, FlxG.height, style));
+ 						add(buttonUp = createHitbox(buttonWidth * 3, 0, buttonWidth, FlxG.height, style));
+-						add(buttonRight = createHitbox(buttonWidth * 4, 0, buttonWidth, FlxG.height, style));
++						add(buttonRight = createHitbox(buttonWidth * 4, 0, FlxG.width - buttonWidth * 4, FlxG.height, style));
+ 				}
+ 		}
+ 	}
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/mobile/options/MobileSettingsSubState.hx NyxenEngine-Mobile-main/source/mobile/options/MobileSettingsSubState.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/mobile/options/MobileSettingsSubState.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/mobile/options/MobileSettingsSubState.hx	2026-12-05 04:35:53.360791023 +0000
+@@ -3,6 +3,7 @@
+ import options.*;
+ 
+ import mobile.backend.MobileData;
++import mobile.backend.FullScreenScaleMode;
+ 
+ class MobileSettingsSubState extends BaseOptionsMenu
+ {
+@@ -11,6 +12,21 @@
+ 		title = Language.getPhrase('mobile_menu', 'Mobile Settings');
+ 		rpcTitle = 'Mobile Settings Menu';
+ 
++		var option:Option = new Option('Nyx Freeplay',
++			'Uses the new futuristic freeplay (mixes, character select, mod separators).\nTurn it off to go back to the classic one.',
++			'nyxFreeplay',
++			BOOL);
++		addOption(option);
++
++		#if mobile
++		var option:Option = new Option('Widescreen',
++			'Fills the whole screen like V-Slice instead of leaving black bars on wide phones.\nIt gets applied when you leave the options menu.',
++			'wideScreen',
++			BOOL);
++		option.onChange = onChangeWideScreen;
++		addOption(option);
++		#end
++
+ 		var option:Option = new Option('Virtual Pad Alpha',
+ 			'How transparent should the virtual pad in menus be?',
+ 			'padAlpha',
+@@ -63,6 +79,12 @@
+ 		super();
+ 	}
+ 
++	function onChangeWideScreen() {
++		// not applied right now so this menu doesn't get resized under your fingers,
++		// FullScreenScaleMode applies it when the next state is created
++		FullScreenScaleMode.preferred = ClientPrefs.data.wideScreen;
++	}
++
+ 	function onChangePadAlpha() {
+ 		virtualPad.alpha = ClientPrefs.data.padAlpha;
+ 	}
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/objects/NyxCapsule.hx NyxenEngine-Mobile-main/source/objects/NyxCapsule.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/objects/NyxCapsule.hx	1970-01-01 00:00:00.000000000 +0000
++++ NyxenEngine-Mobile-main/source/objects/NyxCapsule.hx	2026-12-04 06:10:10.837878700 +0000
+@@ -0,0 +1,178 @@
++package objects;
++
++import backend.NyxFreeplayData.NyxEntry;
++
++/**
++ * One row of the Nyx Freeplay. The state keeps a small pool of these and re-binds them while scrolling,
++ * so lists with hundreds of songs (big mods) stay smooth.
++ * It can be a song capsule or a separator (week / mod).
++ */
++class NyxCapsule extends FlxSpriteGroup
++{
++	public var entry:NyxEntry = null;
++	public var entryIndex:Int = -1;
++	public var panelW:Int;
++	public var panelH:Int;
++	public var isSelected:Bool = false;
++	public var selectShift:Float = 0; // animated by the state (selected capsules slide to the left)
++
++	var glow:FlxSprite;
++	var fill:FlxSprite;
++	var outline:FlxSprite;
++	var bar:FlxSprite;
++	var icon:HealthIcon;
++	var title:FlxText;
++	var sub:FlxText;
++	var badge:FlxText;
++
++	var hBox:FlxSprite;
++	var hLine:FlxSprite;
++	var hText:FlxText;
++
++	var fade:Float = 1;
++
++	public function new(w:Int, h:Int)
++	{
++		super();
++		panelW = w;
++		panelH = h;
++		var c:Int = Std.int(h * 0.28);
++
++		glow = new FlxSprite(-6, -6, NyxTheme.poly('nyx_glow_${w}x$h', w + 12, h + 12, c + 4, FlxColor.TRANSPARENT, 0x66FFFFFF, 6));
++		fill = new FlxSprite(0, 0, NyxTheme.poly('nyx_fill_${w}x$h', w, h, c, NyxTheme.PANEL));
++		outline = new FlxSprite(0, 0, NyxTheme.poly('nyx_line_${w}x$h', w, h, c, FlxColor.TRANSPARENT, FlxColor.WHITE, 2));
++		bar = NyxTheme.rect(10, 10, 4, h - 20, FlxColor.WHITE);
++
++		icon = new HealthIcon('face', false, false);
++		title = NyxTheme.text(86, 8, w - 150, '', 26);
++		sub = NyxTheme.text(86, h - 24, w - 150, '', 14, NyxTheme.DIM);
++		badge = NyxTheme.text(w - 120, 8, 100, '', 14, NyxTheme.CYAN, RIGHT);
++
++		hBox = NyxTheme.rect(0, 0, w, 32, FlxColor.WHITE);
++		hLine = NyxTheme.rect(0, 0, w, 2, FlxColor.WHITE);
++		hText = NyxTheme.text(14, 0, w - 28, '', 20, NyxTheme.TEXT);
++
++		for (spr in [glow, fill, outline, bar])
++			spr.scrollFactor.set();
++		icon.scrollFactor.set();
++
++		add(glow);
++		add(fill);
++		add(outline);
++		add(bar);
++		add(icon);
++		add(title);
++		add(sub);
++		add(badge);
++		add(hBox);
++		add(hLine);
++		add(hText);
++
++		scrollFactor.set();
++		visible = false;
++	}
++
++	public function bind(e:NyxEntry, index:Int):Void
++	{
++		entry = e;
++		entryIndex = index;
++
++		var isSong:Bool = e.kind == NyxEntry.SONG;
++		for (spr in [fill, outline, bar, icon, title, sub, badge])
++			spr.visible = isSong;
++		hLine.visible = hText.visible = !isSong;
++		hBox.visible = e.kind == NyxEntry.MOD;
++		glow.visible = false;
++
++		if (isSong)
++		{
++			title.text = e.label;
++			title.size = e.label.length > 24 ? 18 : (e.label.length > 17 ? 22 : 26);
++			var mixCount:Int = e.mixes.length;
++			sub.text = e.weekLabel.toUpperCase() + (e.modLabel.length > 0 ? '  /  ' + e.modLabel.toUpperCase() : '');
++			badge.text = mixCount > 0 ? '+$mixCount MIX' : '';
++
++			Mods.currentModDirectory = e.folder;
++			icon.changeIcon(e.icon, false);
++			icon.scale.set(0.38, 0.38);
++			icon.updateHitbox();
++			icon.setPosition(x + 14, y + (panelH - icon.height) / 2);
++
++			setAccent(e.color);
++		}
++		else
++		{
++			var mod:Bool = e.kind == NyxEntry.MOD;
++			hText.text = mod ? e.label.toUpperCase() : '// ' + e.label.toUpperCase();
++			hText.size = mod ? 24 : 16;
++			hText.color = mod ? NyxTheme.TEXT : NyxTheme.DIM;
++			hText.y = y + (mod ? 3 : 0);
++			hBox.y = y;
++			hLine.y = y + (mod ? 32 : 18);
++			hLine.alpha = mod ? 1 : 0.35;
++			hLine.scale.y = mod ? 2 : 1;
++			var accent:FlxColor = mod ? NyxTheme.CYAN : NyxTheme.MAGENTA;
++			hLine.color = accent;
++			hBox.color = accent;
++			hText.x = x + 14;
++			hBox.x = hLine.x = x;
++			hText.y = y + (mod ? 3 : -4);
++		}
++		applyFade();
++	}
++
++	function setAccent(c:FlxColor):Void
++	{
++		// keep the accent readable on the dark panel
++		var accent:FlxColor = NyxTheme.mix(c, FlxColor.WHITE, 0.25);
++		outline.color = accent;
++		bar.color = accent;
++		glow.color = accent;
++		badge.color = accent;
++	}
++
++	public function setSelected(value:Bool):Void
++	{
++		if (entry == null || entry.kind != NyxEntry.SONG)
++			return;
++		if (isSelected == value && glow.visible == value)
++			return;
++		isSelected = value;
++		glow.visible = value;
++		fill.color = value ? 0xFFB8C8FF : FlxColor.WHITE;
++		title.color = value ? FlxColor.WHITE : NyxTheme.TEXT;
++		bar.scale.x = value ? 2 : 1;
++	}
++
++	public function setFade(f:Float):Void
++	{
++		if (Math.abs(f - fade) < 0.01)
++			return;
++		fade = f;
++		applyFade();
++	}
++
++	function applyFade():Void
++	{
++		for (spr in [glow, fill, outline, bar, icon, title, sub, badge, hLine, hText])
++			spr.alpha = fade;
++		glow.alpha = fade * 0.9;
++		hBox.alpha = fade * 0.2;
++		if (entry != null && entry.kind == NyxEntry.WEEK)
++			hLine.alpha = fade * 0.35;
++	}
++
++	public function unbind():Void
++	{
++		entryIndex = -1;
++		entry = null;
++		visible = false;
++	}
++
++	/** Screen-space hit test (the freeplay camera never scrolls). */
++	public function hits(px:Float, py:Float):Bool
++	{
++		var h:Float = (entry != null && entry.kind == NyxEntry.SONG) ? panelH : 34;
++		return visible && px >= x && px <= x + panelW && py >= y && py <= y + h;
++	}
++}
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/objects/NyxTheme.hx NyxenEngine-Mobile-main/source/objects/NyxTheme.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/objects/NyxTheme.hx	1970-01-01 00:00:00.000000000 +0000
++++ NyxenEngine-Mobile-main/source/objects/NyxTheme.hx	2026-12-05 04:38:32.569412951 +0000
+@@ -0,0 +1,85 @@
++package objects;
++
++import flixel.graphics.FlxGraphic;
++import flixel.util.FlxSpriteUtil;
++import flixel.text.FlxText.FlxTextAlign;
++
++/**
++ * Colors and procedural graphics for the Nyx Freeplay (futuristic style).
++ * Nothing here needs image files, so it works the same in the base game and in any mod.
++ */
++class NyxTheme
++{
++	public static inline var BG:FlxColor = 0xFF04060E;
++	public static inline var PANEL:FlxColor = 0xE60A1226;
++	public static inline var PANEL_LIGHT:FlxColor = 0xF0121C3A;
++	public static inline var CYAN:FlxColor = 0xFF00E5FF;
++	public static inline var MAGENTA:FlxColor = 0xFFFF2BD6;
++	public static inline var TEXT:FlxColor = 0xFFE8F6FF;
++	public static inline var DIM:FlxColor = 0xFF7B8CAD;
++	public static inline var WARN:FlxColor = 0xFFFF5470;
++
++	/**
++	 * A panel with two cut corners (top-left and bottom-right). The graphic is cached by key,
++	 * so every capsule/button of the same size shares the same bitmap.
++	 */
++	public static function poly(key:String, w:Int, h:Int, chamfer:Int, fill:FlxColor, ?line:FlxColor, thickness:Float = 2):FlxGraphic
++	{
++		var cached:FlxGraphic = FlxG.bitmap.get(key);
++		if (cached != null && cached.bitmap != null) return cached;
++
++		var spr:FlxSprite = new FlxSprite().makeGraphic(w, h, FlxColor.TRANSPARENT, true, key);
++		var pad:Float = thickness / 2;
++		var c:Float = chamfer;
++		var pts:Array<FlxPoint> = [
++			FlxPoint.get(c, pad),
++			FlxPoint.get(w - pad, pad),
++			FlxPoint.get(w - pad, h - c),
++			FlxPoint.get(w - c, h - pad),
++			FlxPoint.get(pad, h - pad),
++			FlxPoint.get(pad, c)
++		];
++
++		if (line != null)
++			FlxSpriteUtil.drawPolygon(spr, pts, fill, {thickness: thickness, color: line});
++		else
++			FlxSpriteUtil.drawPolygon(spr, pts, fill);
++
++		for (p in pts) p.put();
++
++		var graphic:FlxGraphic = spr.graphic;
++		graphic.persist = true;
++		graphic.destroyOnNoUse = false;
++		spr.destroy();
++		return graphic;
++	}
++
++	public static function text(x:Float, y:Float, width:Float, str:String, size:Int = 24, color:FlxColor = TEXT, align:FlxTextAlign = FlxTextAlign.LEFT):FlxText
++	{
++		var t:FlxText = new FlxText(x, y, width, str, size);
++		t.setFormat(Paths.font('vcr.ttf'), size, color, align);
++		t.scrollFactor.set();
++		t.antialiasing = ClientPrefs.data.antialiasing;
++		return t;
++	}
++
++	public static function rect(x:Float, y:Float, w:Int, h:Int, color:FlxColor = FlxColor.WHITE):FlxSprite
++	{
++		var s:FlxSprite = new FlxSprite(x, y).makeGraphic(Std.int(Math.max(1, w)), Std.int(Math.max(1, h)), color);
++		s.scrollFactor.set();
++		return s;
++	}
++
++	/** Button background (cached). */
++	public static function button(w:Int, h:Int, x:Float, y:Float, ?accent:Bool = false):FlxSprite
++	{
++		var key:String = 'nyx_btn_${w}x${h}' + (accent ? '_a' : '');
++		var s:FlxSprite = new FlxSprite(x, y, poly(key, w, h, Std.int(h * 0.3), accent ? 0xF0123A4A : PANEL, accent ? CYAN : 0xFF2B3B66, 2));
++		s.scrollFactor.set();
++		return s;
++	}
++
++	/** Mixes two colors (0 = a, 1 = b). */
++	public static inline function mix(a:FlxColor, b:FlxColor, t:Float):FlxColor
++		return FlxColor.interpolate(a, b, t);
++}
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/objects/StrumNote.hx NyxenEngine-Mobile-main/source/objects/StrumNote.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/objects/StrumNote.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/objects/StrumNote.hx	2026-11-26 19:26:31.391826977 +0000
+@@ -146,6 +146,7 @@
+ 		x += Note.swagWidth * noteData;
+ 		x += 50;
+ 		x += ((FlxG.width / 2) * player);
++		x += mobile.backend.FullScreenScaleMode.getStrumOffset(player, ClientPrefs.data.middleScroll); // widescreen
+ 	}
+ 
+ 	override function update(elapsed:Float) {
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/objects/VideoSprite.hx NyxenEngine-Mobile-main/source/objects/VideoSprite.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/objects/VideoSprite.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/objects/VideoSprite.hx	2026-11-26 19:27:49.003986888 +0000
+@@ -58,7 +58,10 @@
+ 			videoSprite.scale.set(FlxG.width / wd, FlxG.height / hg);
+ 			#end
+ 			*/
++			// fit INSIDE the screen: on widescreen the video keeps its aspect ratio with black bars on the sides
++			// (the black cover behind it fills the rest) instead of getting cropped on top and bottom
+ 			videoSprite.setGraphicSize(FlxG.width);
++			if (videoSprite.height > FlxG.height) videoSprite.setGraphicSize(0, FlxG.height);
+ 			videoSprite.updateHitbox();
+ 			videoSprite.screenCenter();
+ 		});
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/options/BaseOptionsMenu.hx NyxenEngine-Mobile-main/source/options/BaseOptionsMenu.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/options/BaseOptionsMenu.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/options/BaseOptionsMenu.hx	2026-11-26 19:27:38.469561966 +0000
+@@ -40,7 +40,7 @@
+ 		
+ 		bg = new FlxSprite().loadGraphic(Paths.image('menuDesat'));
+ 		bg.color = 0xFFea71fd;
+-		bg.screenCenter();
++		FullScreenScaleMode.fitBackground(bg);
+ 		bg.antialiasing = ClientPrefs.data.antialiasing;
+ 		add(bg);
+ 
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/options/ControlsSubState.hx NyxenEngine-Mobile-main/source/options/ControlsSubState.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/options/ControlsSubState.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/options/ControlsSubState.hx	2026-11-26 19:27:38.469824152 +0000
+@@ -75,7 +75,7 @@
+ 		bg = new FlxSprite().loadGraphic(Paths.image('menuDesat'));
+ 		bg.color = keyboardColor;
+ 		bg.antialiasing = ClientPrefs.data.antialiasing;
+-		bg.screenCenter();
++		FullScreenScaleMode.fitBackground(bg);
+ 		add(bg);
+ 
+ 		var grid:FlxBackdrop = new FlxBackdrop(FlxGridOverlay.createGrid(80, 80, 160, 160, true, 0x33FFFFFF, 0x0));
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/options/LanguageSubState.hx NyxenEngine-Mobile-main/source/options/LanguageSubState.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/options/LanguageSubState.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/options/LanguageSubState.hx	2026-11-26 19:27:38.470035827 +0000
+@@ -16,7 +16,7 @@
+ 		var bg = new FlxSprite().loadGraphic(Paths.image('menuDesat'));
+ 		bg.color = 0xFFea71fd;
+ 		bg.antialiasing = ClientPrefs.data.antialiasing;
+-		bg.screenCenter();
++		FullScreenScaleMode.fitBackground(bg);
+ 		add(bg);
+ 		add(grpLanguages);
+ 
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/options/NotesColorSubState.hx NyxenEngine-Mobile-main/source/options/NotesColorSubState.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/options/NotesColorSubState.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/options/NotesColorSubState.hx	2026-11-26 19:27:38.470268920 +0000
+@@ -58,7 +58,7 @@
+ 		onPixel = PlayState.isPixelStage;
+ 		var bg:FlxSprite = new FlxSprite().loadGraphic(Paths.image('menuDesat'));
+ 		bg.color = 0xFFEA71FD;
+-		bg.screenCenter();
++		FullScreenScaleMode.fitBackground(bg);
+ 		bg.antialiasing = ClientPrefs.data.antialiasing;
+ 		add(bg);
+ 
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/options/OptionsState.hx NyxenEngine-Mobile-main/source/options/OptionsState.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/options/OptionsState.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/options/OptionsState.hx	2026-11-26 19:27:38.469315008 +0000
+@@ -58,9 +58,7 @@
+ 		var bg:FlxSprite = new FlxSprite().loadGraphic(Paths.image('menuDesat'));
+ 		bg.antialiasing = ClientPrefs.data.antialiasing;
+ 		bg.color = 0xFFea71fd;
+-		bg.updateHitbox();
+-
+-		bg.screenCenter();
++		FullScreenScaleMode.fitBackground(bg);
+ 		add(bg);
+ 
+ 		grpOptions = new FlxTypedGroup<Alphabet>();
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/psychlua/FunkinLua.hx NyxenEngine-Mobile-main/source/psychlua/FunkinLua.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/psychlua/FunkinLua.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/psychlua/FunkinLua.hx	2026-11-26 19:28:02.907221960 +0000
+@@ -124,6 +124,12 @@
+ 		// Screen stuff
+ 		set('screenWidth', FlxG.width);
+ 		set('screenHeight', FlxG.height);
++		// Widescreen: screenWidth is already the extended width, these help mods that were made for 1280x720
++		set('wideScreen', FullScreenScaleMode.active);
++		set('defaultScreenWidth', FlxG.initialWidth);
++		set('defaultScreenHeight', FlxG.initialHeight);
++		set('wideOffsetX', FullScreenScaleMode.centerOffsetX); // add this to the x of something made for 1280 to keep it centered
++		set('wideCutoutX', FullScreenScaleMode.gameCutoutSize.x); // total extra width
+ 
+ 
+ 		// PlayState-only variables
+@@ -1224,6 +1230,25 @@
+ 			}
+ 			luaTrace("screenCenter: Object " + obj + " doesn't exist!", false, false, FlxColor.RED);
+ 		});
++		// Makes a sprite cover the whole screen (widescreen safe), keeping its aspect ratio and centering it
++		Lua_helper.add_callback(lua, "fitBackground", function(obj:String, minScale:Float = 1) {
++			var spr:FlxSprite = game.getLuaObject(obj);
++
++			if(spr == null) {
++				var split:Array<String> = obj.split('.');
++				spr = LuaUtils.getObjectDirectly(split[0]);
++				if(split.length > 1) {
++					spr = LuaUtils.getVarInArray(LuaUtils.getPropertyLoop(split), split[split.length-1]);
++				}
++			}
++
++			if(spr != null) {
++				FullScreenScaleMode.fitBackground(spr, minScale);
++				return;
++			}
++			luaTrace("fitBackground: Object " + obj + " doesn't exist!", false, false, FlxColor.RED);
++		});
++		Lua_helper.add_callback(lua, "getWideOffsetX", function() return FullScreenScaleMode.centerOffsetX);
+ 		Lua_helper.add_callback(lua, "objectsOverlap", function(obj1:String, obj2:String) {
+ 			var namesArray:Array<String> = [obj1, obj2];
+ 			var objectsArray:Array<FlxBasic> = [];
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/psychlua/HScript.hx NyxenEngine-Mobile-main/source/psychlua/HScript.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/psychlua/HScript.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/psychlua/HScript.hx	2026-11-26 19:28:02.906397924 +0000
+@@ -171,6 +171,7 @@
+ 		set('Paths', Paths);
+ 		set('Conductor', Conductor);
+ 		set('ClientPrefs', ClientPrefs);
++		set('FullScreenScaleMode', mobile.backend.FullScreenScaleMode); // widescreen info + fitBackground()
+ 		#if ACHIEVEMENTS_ALLOWED
+ 		set('Achievements', Achievements);
+ 		#end
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/states/AchievementsMenuState.hx NyxenEngine-Mobile-main/source/states/AchievementsMenuState.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/states/AchievementsMenuState.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/states/AchievementsMenuState.hx	2026-11-26 19:27:38.471269932 +0000
+@@ -42,9 +42,7 @@
+ 
+ 		var menuBG:FlxSprite = new FlxSprite().loadGraphic(Paths.image('menuBGBlue'));
+ 		menuBG.antialiasing = ClientPrefs.data.antialiasing;
+-		menuBG.setGraphicSize(Std.int(menuBG.width * 1.1));
+-		menuBG.updateHitbox();
+-		menuBG.screenCenter();
++		FullScreenScaleMode.fitBackground(menuBG, 1.1);
+ 		menuBG.scrollFactor.set();
+ 		add(menuBG);
+ 
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/states/CreditsState.hx NyxenEngine-Mobile-main/source/states/CreditsState.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/states/CreditsState.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/states/CreditsState.hx	2026-11-26 19:27:38.470530958 +0000
+@@ -28,7 +28,7 @@
+ 		bg = new FlxSprite().loadGraphic(Paths.image('menuDesat'));
+ 		bg.antialiasing = ClientPrefs.data.antialiasing;
+ 		add(bg);
+-		bg.screenCenter();
++		FullScreenScaleMode.fitBackground(bg);
+ 		
+ 		grpOptions = new FlxTypedGroup<Alphabet>();
+ 		add(grpOptions);
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/states/ErrorState.hx NyxenEngine-Mobile-main/source/states/ErrorState.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/states/ErrorState.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/states/ErrorState.hx	2026-11-26 19:27:38.471073320 +0000
+@@ -23,7 +23,7 @@
+ 		bg.color = FlxColor.GRAY;
+ 		bg.antialiasing = ClientPrefs.data.antialiasing;
+ 		add(bg);
+-		bg.screenCenter();
++		FullScreenScaleMode.fitBackground(bg);
+ 
+ 		errorText = new FlxText(0, 0, FlxG.width - 300, errorMsg, 32);
+ 		errorText.setFormat(Paths.font("vcr.ttf"), 32, FlxColor.WHITE, CENTER, FlxTextBorderStyle.OUTLINE, FlxColor.BLACK);
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/states/FreeplayState.hx NyxenEngine-Mobile-main/source/states/FreeplayState.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/states/FreeplayState.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/states/FreeplayState.hx	2026-12-05 04:35:53.360373867 +0000
+@@ -52,8 +52,19 @@
+ 
+ 	var player:MusicPlayer;
+ 
++	var redirected:Bool = false;
++
+ 	override function create()
+ 	{
++		// Nyx Freeplay replaces this one (can be turned off in Mobile Settings)
++		if(ClientPrefs.data.nyxFreeplay)
++		{
++			redirected = true;
++			stopMusicPlay = true; // keep the menu music, the new state handles it
++			FlxG.switchState(new NyxFreeplayState());
++			return;
++		}
++
+ 		//Paths.clearStoredMemory();
+ 		//Paths.clearUnusedMemory();
+ 		
+@@ -107,7 +118,7 @@
+ 		bg = new FlxSprite().loadGraphic(Paths.image('menuDesat'));
+ 		bg.antialiasing = ClientPrefs.data.antialiasing;
+ 		add(bg);
+-		bg.screenCenter();
++		FullScreenScaleMode.fitBackground(bg);
+ 
+ 		grpSongs = new FlxTypedGroup<Alphabet>();
+ 		add(grpSongs);
+@@ -226,7 +237,7 @@
+ 	var stopMusicPlay:Bool = false;
+ 	override function update(elapsed:Float)
+ 	{
+-		if(WeekData.weeksList.length < 1)
++		if(redirected || WeekData.weeksList.length < 1)
+ 			return;
+ 
+ 		if (FlxG.sound.music.volume < 0.7)
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/states/MainMenuState.hx NyxenEngine-Mobile-main/source/states/MainMenuState.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/states/MainMenuState.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/states/MainMenuState.hx	2026-11-26 19:27:38.468707191 +0000
+@@ -59,9 +59,7 @@
+ 		var bg:FlxSprite = new FlxSprite(-80).loadGraphic(Paths.image('menuBG'));
+ 		bg.antialiasing = ClientPrefs.data.antialiasing;
+ 		bg.scrollFactor.set(0, yScroll);
+-		bg.setGraphicSize(Std.int(bg.width * 1.175));
+-		bg.updateHitbox();
+-		bg.screenCenter();
++		FullScreenScaleMode.fitBackground(bg, 1.175); // covers the whole screen on widescreen too
+ 		add(bg);
+ 
+ 		camFollow = new FlxObject(0, 0, 1, 1);
+@@ -70,9 +68,7 @@
+ 		magenta = new FlxSprite(-80).loadGraphic(Paths.image('menuDesat'));
+ 		magenta.antialiasing = ClientPrefs.data.antialiasing;
+ 		magenta.scrollFactor.set(0, yScroll);
+-		magenta.setGraphicSize(Std.int(magenta.width * 1.175));
+-		magenta.updateHitbox();
+-		magenta.screenCenter();
++		FullScreenScaleMode.fitBackground(magenta, 1.175);
+ 		magenta.visible = false;
+ 		magenta.color = 0xFFfd719b;
+ 		add(magenta);
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/states/ModsMenuState.hx NyxenEngine-Mobile-main/source/states/ModsMenuState.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/states/ModsMenuState.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/states/ModsMenuState.hx	2026-11-26 19:27:38.470820410 +0000
+@@ -71,7 +71,7 @@
+ 		bg.color = 0xFF665AFF;
+ 		bg.antialiasing = ClientPrefs.data.antialiasing;
+ 		add(bg);
+-		bg.screenCenter();
++		FullScreenScaleMode.fitBackground(bg);
+ 
+ 		bgList = FlxSpriteUtil.drawRoundRect(new FlxSprite(40, 40).makeGraphic(340, 440, FlxColor.TRANSPARENT), 0, 0, 340, 440, 15, 15, FlxColor.BLACK);
+ 		bgList.alpha = 0.6;
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/states/NyxFreeplayState.hx NyxenEngine-Mobile-main/source/states/NyxFreeplayState.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/states/NyxFreeplayState.hx	1970-01-01 00:00:00.000000000 +0000
++++ NyxenEngine-Mobile-main/source/states/NyxFreeplayState.hx	2026-12-05 04:37:04.237984845 +0000
+@@ -0,0 +1,1289 @@
++package states;
++
++import backend.WeekData;
++import backend.Highscore;
++import backend.Song;
++import backend.NyxFreeplayData;
++import backend.NyxFreeplayData.NyxEntry;
++import backend.NyxFreeplayData.NyxPlayable;
++
++import objects.Character;
++import objects.HealthIcon;
++import objects.NyxCapsule;
++import objects.NyxTheme;
++
++import options.GameplayChangersSubstate;
++import substates.ResetScoreSubState;
++import substates.NyxCharSelectSubState;
++
++import flixel.group.FlxGroup;
++import flixel.util.FlxGradient;
++import flixel.util.FlxSpriteUtil;
++
++import openfl.geom.Rectangle;
++import openfl.utils.Assets;
++
++/** A touch area (rectangle + callback). */
++typedef NyxHit =
++{
++	var x:Float;
++	var y:Float;
++	var w:Float;
++	var h:Float;
++	var cb:Void->Void;
++	@:optional var enabled:Void->Bool;
++}
++
++/**
++ * Futuristic freeplay (inspired by the V-Slice one):
++ *  - touch first: tap, swipe the list, tap the arrows. Keyboard / controller work too
++ *  - separators for every mod and every week
++ *  - song "mixes" (data/<song>/mixes.json), see backend/NyxFreeplayData.hx
++ *  - pick the playable character (any character of the game or the mods that is playable)
++ *
++ * If the base game has no weeks it simply starts with the mods. Works with widescreen.
++ */
++class NyxFreeplayState extends MusicBeatState
++{
++	// persisted between visits
++	static var curSelected:Int = -1;
++	static var lastDifficultyName:String = null;
++	static var prefsLoaded:Bool = false;
++	/** null = use the character of the chart. */
++	public static var chosenCharacter:String = null;
++
++	var entries:Array<NyxEntry> = [];
++	var entryY:Array<Float> = [];
++	var pool:Array<NyxCapsule> = [];
++	var hits:Array<NyxHit> = [];
++
++	var curDifficulty:Int = 0;
++
++	// layout
++	var topH:Float = 56;
++	var botH:Float = 46;
++	var leftW:Float;
++	var rightW:Float;
++	var listX:Float;
++	var capW:Int;
++	var capH:Int = 64;
++	var centerY:Float;
++	var notch:Float = 0;
++	var floorY:Float;
++	var charCenterX:Float;
++
++	// scrolling
++	var scrollY:Float = 0;
++	var targetY:Float = 0;
++	var firstVisible:Int = 0;
++
++	// touch
++	var tDown:Bool = false;
++	var tDrag:Bool = false;
++	var tOnList:Bool = false;
++	var tStartX:Float = 0;
++	var tStartY:Float = 0;
++	var tLastY:Float = 0;
++	var tVel:Float = 0;
++	var holdTime:Float = 0;
++
++	// look
++	var time:Float = 0;
++	var accent:FlxColor = NyxTheme.CYAN;
++	var accentTarget:FlxColor = NyxTheme.CYAN;
++	var grid:FlxSprite;
++	var glowL:FlxSprite;
++	var glowR:FlxSprite;
++	var topLine:FlxSprite;
++	var platform:FlxSprite;
++	var ring:FlxSprite;
++	var tintables:Array<FlxSprite> = [];
++
++	// left panel
++	var charLayer:FlxGroup;
++	var charSprite:Character = null;
++	var shownCharName:String = null;
++	var danceTimer:Float = 0;
++	var diffText:FlxText;
++	var diffArrowL:FlxText;
++	var diffArrowR:FlxText;
++	var mixBox:FlxSprite;
++	var mixText:FlxText;
++	var mixArrowL:FlxText;
++	var mixArrowR:FlxText;
++	var charBtnIcon:HealthIcon;
++	var charBtnName:FlxText;
++	var chartWarn:FlxText;
++
++	// right panel
++	var scoreDigits:Array<FlxText> = [];
++	var clearedText:FlxText;
++	var cardIcon:HealthIcon;
++	var cardTitle:FlxText;
++	var cardSub:FlxText;
++	var cardInfo:FlxText;
++	var lerpScore:Float = 0;
++	var intendedScore:Int = 0;
++	var lerpRating:Float = 0;
++	var intendedRating:Float = 0;
++	var lastShownScore:Int = -1;
++
++	// top bar
++	var sectionText:FlxText;
++
++	// errors
++	var errorBG:FlxSprite;
++	var errorText:FlxText;
++
++	// audio preview / settle
++	var settleTimer:Float = 0;
++	var settled:Bool = true;
++	var previewKey:String = null;
++	var previewing:Bool = false;
++	var stopMusicPlay:Bool = false;
++	var peekedPlayer:Map<String, String> = [];
++
++	var hasSongs:Bool = false;
++
++	override function create()
++	{
++		persistentUpdate = true;
++		PlayState.isStoryMode = false;
++
++		#if DISCORD_ALLOWED
++		DiscordClient.changePresence("In the Menus", null);
++		#end
++
++		if (!prefsLoaded)
++		{
++			prefsLoaded = true;
++			if (FlxG.save.data.nyxFreeplayChar != null)
++				chosenCharacter = Std.string(FlxG.save.data.nyxFreeplayChar);
++		}
++		if (lastDifficultyName == null)
++			lastDifficultyName = Difficulty.getDefault();
++
++		entries = NyxFreeplayData.buildEntries();
++		for (e in entries)
++			if (e.selectable) hasSongs = true;
++
++		Mods.loadTopMod();
++
++		var W:Float = FlxG.width;
++		var H:Float = FlxG.height;
++		notch = FullScreenScaleMode.gameNotchSize.x;
++		leftW = Math.floor(W * 0.34);
++		rightW = Math.floor(W * 0.25);
++		listX = leftW;
++		capW = Std.int(Math.max(300, W - leftW - rightW - 8));
++		centerY = topH + (H - topH - botH) / 2;
++
++		buildBackground(W, H);
++
++		if (!hasSongs)
++		{
++			buildEmpty(W, H);
++			super.create();
++			return;
++		}
++
++		buildList(H);
++		buildLeftPanel(W, H);
++		buildRightPanel(W, H);
++		buildTopBar(W, H);
++		buildBottomBar(W, H);
++		buildErrorOverlay(W, H);
++
++		// first selection: keep the last one if it still exists, otherwise the first song
++		if (curSelected < 0 || curSelected >= entries.length || !entries[curSelected].selectable)
++			curSelected = nextSelectable(-1, 1);
++
++		targetY = scrollY = entryY[curSelected];
++		select(curSelected, false, true);
++		accent = accentTarget;
++		applyAccent(accent);
++
++		super.create();
++	}
++
++	// ------------------------------------------------------------------------------------------
++	// Build
++	// ------------------------------------------------------------------------------------------
++
++	function buildBackground(W:Float, H:Float):Void
++	{
++		add(NyxTheme.rect(0, 0, Std.int(W), Std.int(H), NyxTheme.BG));
++
++		grid = new FlxSprite().makeGraphic(Std.int(W) + 120, Std.int(H) + 120, FlxColor.TRANSPARENT, true);
++		var bmp = grid.pixels;
++		var r:Rectangle = new Rectangle();
++		var gx:Int = 0;
++		while (gx < grid.width)
++		{
++			r.setTo(gx, 0, 1, grid.height);
++			bmp.fillRect(r, 0x30FFFFFF);
++			gx += 60;
++		}
++		var gy:Int = 0;
++		while (gy < grid.height)
++		{
++			r.setTo(0, gy, grid.width, 1);
++			bmp.fillRect(r, 0x30FFFFFF);
++			gy += 60;
++		}
++		grid.dirty = true;
++		grid.scrollFactor.set();
++		grid.alpha = 0.35;
++		add(grid);
++		tintables.push(grid);
++
++		glowL = FlxGradient.createGradientFlxSprite(Std.int(leftW + 80), Std.int(H), [0x66FFFFFF, 0x00FFFFFF], 1, 0);
++		glowL.scrollFactor.set();
++		add(glowL);
++		tintables.push(glowL);
++
++		glowR = FlxGradient.createGradientFlxSprite(Std.int(rightW + 80), Std.int(H), [0x00FFFFFF, 0x4DFFFFFF], 1, 0);
++		glowR.setPosition(W - glowR.width, 0);
++		glowR.scrollFactor.set();
++		add(glowR);
++		tintables.push(glowR);
++
++		// scanlines
++		var scan:FlxSprite = new FlxSprite().makeGraphic(Std.int(W), Std.int(H), FlxColor.TRANSPARENT, true);
++		var sb = scan.pixels;
++		var sy:Int = 0;
++		while (sy < H)
++		{
++			r.setTo(0, sy, W, 1);
++			sb.fillRect(r, 0x16000000);
++			sy += 3;
++		}
++		scan.dirty = true;
++		scan.scrollFactor.set();
++		add(scan);
++	}
++
++	function buildEmpty(W:Float, H:Float):Void
++	{
++		var panel:FlxSprite = new FlxSprite(W / 2 - 340, H / 2 - 130, NyxTheme.poly('nyx_empty', 680, 260, 28, NyxTheme.PANEL, NyxTheme.WARN, 2));
++		panel.scrollFactor.set();
++		add(panel);
++
++		add(NyxTheme.text(panel.x + 20, panel.y + 24, 640, 'NO SONGS FOUND', 36, NyxTheme.WARN, CENTER));
++		add(NyxTheme.text(panel.x + 30, panel.y + 86, 620,
++			'There are no weeks with songs for the freeplay.\nAdd weeks to the base game or to a mod (mods/<your mod>/weeks)\nand make sure the mod is enabled.', 18, NyxTheme.TEXT, CENTER));
++
++		addButton('BACK', panel.x + 40, panel.y + 190, 260, 44, false, function() exitToMenu());
++		addButton('WEEK EDITOR', panel.x + 380, panel.y + 190, 260, 44, true, function()
++		{
++			persistentUpdate = false;
++			MusicBeatState.switchState(new states.editors.WeekEditorState());
++		});
++	}
++
++	function buildList(H:Float):Void
++	{
++		var y:Float = 0;
++		for (e in entries)
++		{
++			var h:Float = e.kind == NyxEntry.SONG ? capH + 10 : (e.kind == NyxEntry.MOD ? 58 : 40);
++			entryY.push(y + h / 2);
++			y += h;
++		}
++
++		var poolSize:Int = Std.int(Math.ceil((H - topH - botH) / 34)) + 4;
++		for (i in 0...poolSize)
++		{
++			var cap:NyxCapsule = new NyxCapsule(capW, capH);
++			pool.push(cap);
++			add(cap);
++		}
++	}
++
++	function buildLeftPanel(W:Float, H:Float):Void
++	{
++		var pad:Float = 20 + notch;
++		var boxW:Int = Std.int(leftW - 40 - notch);
++		charCenterX = pad + boxW / 2;
++
++		// difficulty selector (like the NORM one of V-Slice)
++		var diffY:Float = topH + 14;
++		var diffBox:FlxSprite = NyxTheme.button(boxW, 48, pad, diffY, true);
++		add(diffBox);
++		diffArrowL = NyxTheme.text(pad + 8, diffY + 6, 40, '<', 32, NyxTheme.CYAN, CENTER);
++		diffArrowR = NyxTheme.text(pad + boxW - 48, diffY + 6, 40, '>', 32, NyxTheme.CYAN, CENTER);
++		diffText = NyxTheme.text(pad + 50, diffY + 7, boxW - 100, 'NORMAL', 30, NyxTheme.TEXT, CENTER);
++		add(diffArrowL);
++		add(diffArrowR);
++		add(diffText);
++		addHit(pad, diffY, 70, 48, function() changeDifficulty(-1));
++		addHit(pad + boxW - 70, diffY, 70, 48, function() changeDifficulty(1));
++
++		// mix selector (only shown for songs with mixes)
++		var mixY:Float = diffY + 56;
++		mixBox = NyxTheme.button(boxW, 38, pad, mixY);
++		add(mixBox);
++		mixArrowL = NyxTheme.text(pad + 6, mixY + 4, 30, '<', 24, NyxTheme.MAGENTA, CENTER);
++		mixArrowR = NyxTheme.text(pad + boxW - 36, mixY + 4, 30, '>', 24, NyxTheme.MAGENTA, CENTER);
++		mixText = NyxTheme.text(pad + 40, mixY + 8, boxW - 80, 'MIX: ORIGINAL', 20, NyxTheme.TEXT, CENTER);
++		add(mixArrowL);
++		add(mixArrowR);
++		add(mixText);
++		var mixVisible = function() return currentEntry() != null && currentEntry().mixes.length > 0;
++		addHit(pad, mixY, boxW / 2, 38, function() changeMix(-1), mixVisible);
++		addHit(pad + boxW / 2, mixY, boxW / 2, 38, function() changeMix(1), mixVisible);
++
++		// character button
++		var btnY:Float = H - botH - 62;
++		var charBtn:FlxSprite = NyxTheme.button(boxW, 52, pad, btnY);
++		add(charBtn);
++		charBtnIcon = new HealthIcon('bf', false, false);
++		charBtnIcon.scrollFactor.set();
++		add(charBtnIcon);
++		add(NyxTheme.text(pad + 70, btnY + 5, boxW - 80, 'PLAYING AS  (TAP TO CHANGE)', 12, NyxTheme.DIM));
++		charBtnName = NyxTheme.text(pad + 70, btnY + 20, boxW - 80, 'DEFAULT', 24, NyxTheme.TEXT);
++		add(charBtnName);
++		addHit(pad, btnY, boxW, 52, openCharSelect);
++
++		// holographic platform
++		var pw:Int = Std.int(boxW * 0.9);
++		var ph:Int = 64;
++		floorY = btnY - 26;
++		platform = new FlxSprite(charCenterX - pw / 2, floorY - ph / 2 - 2).makeGraphic(pw, ph, FlxColor.TRANSPARENT, true);
++		FlxSpriteUtil.drawEllipse(platform, 3, 3, pw - 6, ph - 6, 0x22FFFFFF, {thickness: 3, color: FlxColor.WHITE});
++		platform.scrollFactor.set();
++		add(platform);
++		tintables.push(platform);
++
++		ring = new FlxSprite(platform.x, platform.y).makeGraphic(pw, ph, FlxColor.TRANSPARENT, true);
++		FlxSpriteUtil.drawEllipse(ring, 3, 3, pw - 6, ph - 6, FlxColor.TRANSPARENT, {thickness: 2, color: FlxColor.WHITE});
++		ring.scrollFactor.set();
++		add(ring);
++		tintables.push(ring);
++
++		charLayer = new FlxGroup();
++		add(charLayer);
++
++		chartWarn = NyxTheme.text(pad, mixY + 46, boxW, '', 16, NyxTheme.WARN, CENTER);
++		add(chartWarn);
++	}
++
++	function buildRightPanel(W:Float, H:Float):Void
++	{
++		var x0:Float = W - rightW + 6;
++		var w:Float = rightW - 18;
++
++		add(NyxTheme.text(x0, topH + 14, w, 'HIGHSCORE', 26, NyxTheme.MAGENTA, RIGHT));
++
++		var boxW:Int = Std.int(Math.min(40, (w - 6 * 4) / 7));
++		var totalW:Float = boxW * 7 + 6 * 4;
++		var dx:Float = x0 + w - totalW;
++		for (i in 0...7)
++		{
++			var box:FlxSprite = new FlxSprite(dx + i * (boxW + 4), topH + 46, NyxTheme.poly('nyx_digit_$boxW', boxW, 46, 10, NyxTheme.PANEL_LIGHT, NyxTheme.CYAN, 2));
++			box.scrollFactor.set();
++			add(box);
++			var t:FlxText = NyxTheme.text(box.x, box.y + 6, boxW, '0', 30, NyxTheme.TEXT, CENTER);
++			scoreDigits.push(t);
++			add(t);
++		}
++		clearedText = NyxTheme.text(x0, topH + 98, w, 'CLEARED 0%', 18, NyxTheme.CYAN, RIGHT);
++		add(clearedText);
++
++		// song card (the "album" of V-Slice)
++		var cardH:Int = Std.int(Math.min(270, H - topH - botH - 190));
++		var cardY:Float = topH + 134;
++		var card:FlxSprite = new FlxSprite(x0, cardY, NyxTheme.poly('nyx_card_${Std.int(w)}x$cardH', Std.int(w), cardH, 26, NyxTheme.PANEL, 0xFF2B3B66, 2));
++		card.scrollFactor.set();
++		add(card);
++
++		var frame:FlxSprite = new FlxSprite(x0 + w / 2 - 70, cardY + 16, NyxTheme.poly('nyx_cardframe', 140, 140, 22, 0x66000000, FlxColor.WHITE, 2));
++		frame.scrollFactor.set();
++		add(frame);
++		tintables.push(frame);
++
++		cardIcon = new HealthIcon('face', false, false);
++		cardIcon.scrollFactor.set();
++		add(cardIcon);
++
++		cardTitle = NyxTheme.text(x0 + 10, cardY + 168, w - 20, '', 24, NyxTheme.TEXT, CENTER);
++		cardSub = NyxTheme.text(x0 + 10, cardY + 198, w - 20, '', 14, NyxTheme.DIM, CENTER);
++		cardInfo = NyxTheme.text(x0 + 10, cardY + 218, w - 20, '', 16, NyxTheme.CYAN, CENTER);
++		add(cardTitle);
++		add(cardSub);
++		add(cardInfo);
++	}
++
++	function buildTopBar(W:Float, H:Float):Void
++	{
++		add(NyxTheme.rect(0, 0, Std.int(W), Std.int(topH), 0xF0050810));
++		topLine = NyxTheme.rect(0, topH - 2, Std.int(W), 2, FlxColor.WHITE);
++		add(topLine);
++		tintables.push(topLine);
++
++		addButton('<', 12 + notch, 8, 46, 40, false, function() exitToMenu());
++		add(NyxTheme.text(70 + notch, 8, 400, 'FREEPLAY', 40, NyxTheme.TEXT));
++
++		var sw:Int = Std.int(Math.min(400, W * 0.36));
++		var sx:Float = W - sw - 12;
++		add(NyxTheme.button(sw, 40, sx, 8));
++		sectionText = NyxTheme.text(sx + 10, 14, sw - 20, '', 22, NyxTheme.CYAN, CENTER);
++		add(sectionText);
++		addHit(sx, 8, sw, 40, function() jumpSection(1));
++	}
++
++	function buildBottomBar(W:Float, H:Float):Void
++	{
++		var y:Float = H - botH;
++		add(NyxTheme.rect(0, y, Std.int(W), Std.int(botH), 0xF0050810));
++		var line:FlxSprite = NyxTheme.rect(0, y, Std.int(W), 2, FlxColor.WHITE);
++		add(line);
++		tintables.push(line);
++
++		var cx:Float = listX + 6;
++		var cw:Int = Std.int(Math.min(170, (W - leftW - rightW - 24) / 3));
++		addButton('MODIFIERS', cx, y + 6, cw, 34, false, openModifiers);
++		addButton('RESET SCORE', cx + cw + 8, y + 6, cw, 34, false, openReset);
++		addButton('NEXT SECTION', cx + (cw + 8) * 2, y + 6, cw, 34, false, function() jumpSection(1));
++
++		var pw:Int = Std.int(rightW - 18);
++		addButton('PLAY', W - pw - 12, y + 3, pw, 40, true, startSong);
++	}
++
++	function buildErrorOverlay(W:Float, H:Float):Void
++	{
++		errorBG = NyxTheme.rect(0, 0, Std.int(W), Std.int(H), FlxColor.BLACK);
++		errorBG.alpha = 0.75;
++		errorBG.visible = false;
++		add(errorBG);
++
++		errorText = NyxTheme.text(50, 0, W - 100, '', 22, NyxTheme.WARN, CENTER);
++		errorText.visible = false;
++		add(errorText);
++	}
++
++	function addButton(label:String, x:Float, y:Float, w:Int, h:Int, accentStyle:Bool, cb:Void->Void):Void
++	{
++		add(NyxTheme.button(w, h, x, y, accentStyle));
++		var size:Int = h >= 44 ? 24 : (h >= 38 ? 20 : 16);
++		add(NyxTheme.text(x, y + (h - size) / 2 - 2, w, label, size, accentStyle ? NyxTheme.CYAN : NyxTheme.TEXT, CENTER));
++		addHit(x, y, w, h, cb);
++	}
++
++	function addHit(x:Float, y:Float, w:Float, h:Float, cb:Void->Void, ?enabled:Void->Bool):Void
++	{
++		hits.push({x: x, y: y, w: w, h: h, cb: cb, enabled: enabled});
++	}
++
++	// ------------------------------------------------------------------------------------------
++	// Selection
++	// ------------------------------------------------------------------------------------------
++
++	inline function currentEntry():NyxEntry
++		return (curSelected >= 0 && curSelected < entries.length) ? entries[curSelected] : null;
++
++	/** Next song (skipping separators) from `from` in `dir`, wrapping around. */
++	function nextSelectable(from:Int, dir:Int):Int
++	{
++		var n:Int = entries.length;
++		var i:Int = from;
++		for (_ in 0...n)
++		{
++			i = FlxMath.wrap(i + dir, 0, n - 1);
++			if (entries[i].selectable) return i;
++		}
++		return Std.int(Math.max(0, from));
++	}
++
++	function nearestSelectable(pos:Float):Int
++	{
++		var best:Int = curSelected;
++		var bestDist:Float = Math.POSITIVE_INFINITY;
++		for (i in 0...entries.length)
++		{
++			if (!entries[i].selectable) continue;
++			var d:Float = Math.abs(entryY[i] - pos);
++			if (d < bestDist)
++			{
++				bestDist = d;
++				best = i;
++			}
++		}
++		return best;
++	}
++
++	function moveSelection(dir:Int):Void
++	{
++		select(nextSelectable(curSelected, dir), true, true);
++	}
++
++	function jumpSection(dir:Int):Void
++	{
++		// first song after the next (or previous) week header
++		var i:Int = curSelected;
++		var n:Int = entries.length;
++
++		if (dir > 0)
++		{
++			for (_ in 0...n)
++			{
++				i = FlxMath.wrap(i + 1, 0, n - 1);
++				if (entries[i].kind == NyxEntry.WEEK) break;
++			}
++			select(nextSelectable(i, 1), true, true);
++		}
++		else
++		{
++			// go to the start of this week, or the previous one if we're already there
++			while (i > 0 && entries[i].kind != NyxEntry.WEEK) i--;
++			var first:Int = nextSelectable(i, 1);
++			if (first == curSelected)
++			{
++				i = Std.int(Math.max(0, i - 1));
++				while (i > 0 && entries[i].kind != NyxEntry.WEEK) i--;
++				first = nextSelectable(i, 1);
++			}
++			select(first, true, true);
++		}
++	}
++
++	function select(index:Int, sound:Bool = true, moveScroll:Bool = true):Void
++	{
++		if (index < 0 || index >= entries.length || !entries[index].selectable) return;
++
++		var changed:Bool = index != curSelected;
++		curSelected = index;
++		var e:NyxEntry = entries[index];
++
++		if (sound && changed) FlxG.sound.play(Paths.sound('scrollMenu'), 0.4);
++		if (moveScroll) targetY = entryY[index];
++
++		// week folder / difficulties of this song (same thing the old freeplay does)
++		Mods.currentModDirectory = e.folder;
++		PlayState.storyWeek = e.week;
++		Difficulty.loadFromWeek();
++
++		var lastIndex:Int = Difficulty.list.indexOf(lastDifficultyName);
++		if (e.lastDifficulty != null && Difficulty.list.contains(e.lastDifficulty))
++			curDifficulty = Difficulty.list.indexOf(e.lastDifficulty);
++		else if (lastIndex > -1)
++			curDifficulty = lastIndex;
++		else if (Difficulty.list.contains(Difficulty.getDefault()))
++			curDifficulty = Difficulty.list.indexOf(Difficulty.getDefault());
++		else
++			curDifficulty = 0;
++
++		hideError();
++		accentTarget = e.color;
++
++		refreshDifficulty();
++		refreshMix();
++		refreshCard();
++		refreshSection();
++		refreshCharacter();
++
++		if (changed)
++		{
++			settled = false;
++			settleTimer = 0.7;
++		}
++	}
++
++	function changeDifficulty(change:Int):Void
++	{
++		var e:NyxEntry = currentEntry();
++		if (e == null || Difficulty.list.length < 2) return;
++
++		curDifficulty = FlxMath.wrap(curDifficulty + change, 0, Difficulty.list.length - 1);
++		FlxG.sound.play(Paths.sound('scrollMenu'), 0.4);
++		lastDifficultyName = Difficulty.getString(curDifficulty, false);
++		e.lastDifficulty = lastDifficultyName;
++
++		hideError();
++		refreshDifficulty();
++		refreshCharacter();
++		settled = false;
++		settleTimer = 0.5;
++	}
++
++	function changeMix(change:Int):Void
++	{
++		var e:NyxEntry = currentEntry();
++		if (e == null || e.mixes.length < 1) return;
++
++		e.mixIndex = FlxMath.wrap(e.mixIndex + change, 0, e.mixes.length);
++		FlxG.sound.play(Paths.sound('scrollMenu'), 0.4);
++
++		hideError();
++		refreshMix();
++		refreshDifficulty();
++		refreshCard();
++		refreshCharacter();
++		settled = false;
++		settleTimer = 0.5;
++	}
++
++	// ------------------------------------------------------------------------------------------
++	// Refresh the UI
++	// ------------------------------------------------------------------------------------------
++
++	function refreshDifficulty():Void
++	{
++		var e:NyxEntry = currentEntry();
++		if (e == null) return;
++
++		var multi:Bool = Difficulty.list.length > 1;
++		diffText.text = Difficulty.getString(curDifficulty).toUpperCase();
++		diffArrowL.visible = diffArrowR.visible = multi;
++
++		intendedScore = Highscore.getScore(e.scoreKey(), curDifficulty);
++		intendedRating = Highscore.getRating(e.scoreKey(), curDifficulty);
++
++		chartWarn.text = chartExists(e, curDifficulty) ? '' : 'CHART NOT FOUND\n' + chartFileName(e, curDifficulty) + '.json';
++	}
++
++	function refreshMix():Void
++	{
++		var e:NyxEntry = currentEntry();
++		if (e == null) return;
++
++		var show:Bool = e.mixes.length > 0;
++		mixBox.visible = mixText.visible = mixArrowL.visible = mixArrowR.visible = show;
++		mixText.text = 'MIX: ' + e.mixName().toUpperCase();
++	}
++
++	function refreshCard():Void
++	{
++		var e:NyxEntry = currentEntry();
++		if (e == null) return;
++
++		Mods.currentModDirectory = e.folder;
++		cardIcon.changeIcon(e.iconName(), false);
++		cardIcon.scale.set(0.8, 0.8);
++		cardIcon.updateHitbox();
++		var x0:Float = FlxG.width - rightW + 6;
++		var w:Float = rightW - 18;
++		cardIcon.setPosition(x0 + w / 2 - cardIcon.width / 2, topH + 134 + 16 + 70 - cardIcon.height / 2);
++
++		cardTitle.text = e.label.toUpperCase();
++		cardTitle.size = e.label.length > 18 ? 18 : 24;
++		cardSub.text = e.weekLabel.toUpperCase() + '  /  ' + e.modLabel.toUpperCase();
++		cardInfo.text = e.mixName().toUpperCase();
++	}
++
++	function refreshSection():Void
++	{
++		var e:NyxEntry = currentEntry();
++		if (e == null) return;
++		var t:String = e.modLabel.toUpperCase() + ' / ' + e.weekLabel.toUpperCase();
++		sectionText.text = t;
++		sectionText.size = t.length > 28 ? 16 : 22;
++	}
++
++	function applyAccent(c:FlxColor):Void
++	{
++		for (spr in tintables)
++			spr.color = c;
++	}
++
++	// ------------------------------------------------------------------------------------------
++	// Character
++	// ------------------------------------------------------------------------------------------
++
++	/** Character forced by the player or by the mix (null = the one of the chart). */
++	function forcedCharacter(e:NyxEntry):String
++	{
++		if (chosenCharacter != null && NyxFreeplayData.isPlayable(chosenCharacter, e.folder))
++			return chosenCharacter;
++
++		var mix = e.currentMix();
++		if (mix != null && mix.player != null && mix.player.length > 0)
++			return mix.player;
++		return null;
++	}
++
++	function peekKey(e:NyxEntry, diff:Int):String
++		return e.folder + '|' + chartFileName(e, diff);
++
++	function refreshCharacter():Void
++	{
++		var e:NyxEntry = currentEntry();
++		if (e == null) return;
++
++		var forced:String = forcedCharacter(e);
++		var shown:String = forced;
++		if (shown == null)
++		{
++			var peeked:String = peekedPlayer.get(peekKey(e, curDifficulty));
++			shown = (peeked != null) ? peeked : (shownCharName != null ? shownCharName : 'bf');
++		}
++		showCharacter(shown, e);
++
++		var info:NyxPlayable = NyxFreeplayData.findPlayable(shown, e.folder);
++		charBtnIcon.changeIcon(info != null ? info.icon : shown, false);
++		charBtnIcon.scale.set(0.4, 0.4);
++		charBtnIcon.updateHitbox();
++		var pad:Float = 20 + notch;
++		var btnY:Float = FlxG.height - botH - 62;
++		charBtnIcon.setPosition(pad + 34 - charBtnIcon.width / 2, btnY + 26 - charBtnIcon.height / 2);
++
++		charBtnName.text = (forced != null) ? shown.toUpperCase() : 'DEFAULT  (' + shown.toUpperCase() + ')';
++		charBtnName.size = charBtnName.text.length > 22 ? 16 : 22;
++	}
++
++	function showCharacter(name:String, e:NyxEntry):Void
++	{
++		if (name == shownCharName && charSprite != null) return;
++		shownCharName = name;
++
++		Mods.currentModDirectory = e.folder;
++
++		var next:Character = null;
++		try
++		{
++			// pico-speaker & friends need the PlayState, skip them in the menu
++			if (name == 'pico-speaker') name = 'pico-playable';
++			next = new Character(0, 0, name, true);
++			next.flipX = !next.flipX; // look at the list
++			next.scrollFactor.set();
++
++			var maxH:Float = floorY - (topH + 130);
++			var maxW:Float = leftW - 30;
++			var sx:Float = next.scale.x;
++			var sy:Float = next.scale.y;
++			var fit:Float = Math.min(1.0, Math.min(maxH / (next.frameHeight * sy), maxW / (next.frameWidth * sx)));
++			next.scale.set(sx * fit, sy * fit);
++
++			// the sprite scales from its center, so place it by its visual center / bottom
++			next.x = charCenterX - next.frameWidth / 2 + next.offset.x;
++			next.y = floorY - next.frameHeight * (1 + next.scale.y) / 2 + next.offset.y;
++			next.alpha = 0;
++			FlxTween.tween(next, {alpha: 1}, 0.25);
++		}
++		catch (ex:Dynamic)
++		{
++			trace('Nyx Freeplay: could not load character "$name": $ex');
++			if (next != null) next.destroy();
++			next = null;
++		}
++
++		if (charSprite != null)
++		{
++			charLayer.remove(charSprite, true);
++			charSprite.destroy();
++		}
++		charSprite = next;
++		if (next != null) charLayer.add(next);
++	}
++
++	function openCharSelect():Void
++	{
++		var e:NyxEntry = currentEntry();
++		if (e == null) return;
++
++		persistentUpdate = false;
++		FlxG.sound.play(Paths.sound('scrollMenu'), 0.4);
++		openSubState(new NyxCharSelectSubState(NyxFreeplayData.getPlayable(e.folder), chosenCharacter, function(name:String)
++		{
++			chosenCharacter = name;
++			FlxG.save.data.nyxFreeplayChar = name;
++			FlxG.save.flush();
++			shownCharName = null; // force the reload
++			refreshCharacter();
++		}));
++	}
++
++	// ------------------------------------------------------------------------------------------
++	// Charts
++	// ------------------------------------------------------------------------------------------
++
++	function chartFileName(e:NyxEntry, diff:Int):String
++		return Highscore.formatSong(e.chartName(), diff);
++
++	function chartExists(e:NyxEntry, diff:Int):Bool
++	{
++		Mods.currentModDirectory = e.folder;
++		var path:String = Paths.json(Paths.formatToSongPath(e.songName) + '/' + chartFileName(e, diff));
++		#if MODS_ALLOWED
++		if (FileSystem.exists(path)) return true;
++		#end
++		return Assets.exists(path);
++	}
++
++	/** Reads the player of the chart (to show the right character when the player didn't choose one). */
++	function peekPlayer(e:NyxEntry):Void
++	{
++		var key:String = peekKey(e, curDifficulty);
++		if (peekedPlayer.exists(key)) return;
++
++		Mods.currentModDirectory = e.folder;
++		try
++		{
++			var chart = Song.getChart(chartFileName(e, curDifficulty), Paths.formatToSongPath(e.songName));
++			if (chart != null && chart.player1 != null)
++				peekedPlayer.set(key, chart.player1);
++		}
++		catch (ex:Dynamic) {}
++	}
++
++	// ------------------------------------------------------------------------------------------
++	// Audio preview
++	// ------------------------------------------------------------------------------------------
++
++	function onSettled():Void
++	{
++		var e:NyxEntry = currentEntry();
++		if (e == null) return;
++
++		peekPlayer(e);
++		refreshCharacter();
++		playPreview(e);
++	}
++
++	function playPreview(e:NyxEntry):Void
++	{
++		var key:String = e.folder + '|' + Paths.formatToSongPath(e.songName);
++		if (key == previewKey) return;
++
++		try
++		{
++			Mods.currentModDirectory = e.folder;
++			var inst = Paths.inst(e.songName);
++			if (inst == null) return;
++
++			previewKey = key;
++			FlxG.sound.playMusic(inst, 0);
++			if (FlxG.sound.music != null)
++			{
++				// skip the very beginning of the song
++				var len:Float = FlxG.sound.music.length;
++				if (len > 30000) FlxG.sound.music.time = len * 0.2;
++				FlxTween.tween(FlxG.sound.music, {volume: 0.7}, 1);
++				previewing = true;
++			}
++		}
++		catch (ex:Dynamic)
++		{
++			trace('Nyx Freeplay: no preview for "${e.songName}": $ex');
++		}
++	}
++
++	// ------------------------------------------------------------------------------------------
++	// Start / exit
++	// ------------------------------------------------------------------------------------------
++
++	function startSong():Void
++	{
++		var e:NyxEntry = currentEntry();
++		if (e == null || !e.selectable) return;
++
++		persistentUpdate = false;
++		Mods.currentModDirectory = e.folder;
++
++		var folder:String = Paths.formatToSongPath(e.songName);
++		var file:String = chartFileName(e, curDifficulty);
++
++		try
++		{
++			Song.loadFromJson(file, folder);
++			PlayState.isStoryMode = false;
++			PlayState.storyDifficulty = curDifficulty;
++
++			// the character: chosen by the player, forced by the mix, or the one of the chart
++			var forced:String = forcedCharacter(e);
++			if (forced != null && PlayState.SONG != null)
++				PlayState.SONG.player1 = forced;
++
++			// every mix has its own score
++			Song.scoreKey = e.scoreKey();
++
++			trace('CURRENT WEEK: ' + WeekData.getWeekFileName());
++		}
++		catch (ex:haxe.Exception)
++		{
++			trace('ERROR! ${ex.message}');
++
++			var errorStr:String = ex.message;
++			if (errorStr.contains('There is no TEXT asset with an ID of'))
++				errorStr = 'Missing file: ' + file + '.json';
++			else
++				errorStr += '\n\n' + ex.stack;
++
++			showError('ERROR WHILE LOADING CHART:\n$errorStr');
++			persistentUpdate = true;
++			return;
++		}
++
++		@:privateAccess
++		if (PlayState._lastLoadedModDirectory != Mods.currentModDirectory)
++		{
++			trace('CHANGED MOD DIRECTORY, RELOADING STUFF');
++			Paths.freeGraphicsFromMemory();
++		}
++
++		LoadingState.prepareToSong();
++		LoadingState.loadAndSwitchState(new PlayState());
++		#if !SHOW_LOADING_SCREEN
++		FlxG.sound.music.stop();
++		#end
++		stopMusicPlay = true;
++
++		#if (MODS_ALLOWED && DISCORD_ALLOWED)
++		DiscordClient.loadModRPC();
++		#end
++	}
++
++	function showError(text:String):Void
++	{
++		errorText.text = text;
++		errorText.screenCenter(Y);
++		errorText.visible = errorBG.visible = true;
++		FlxG.sound.play(Paths.sound('cancelMenu'));
++	}
++
++	function hideError():Void
++	{
++		if (errorBG == null) return;
++		errorText.visible = errorBG.visible = false;
++	}
++
++	function exitToMenu():Void
++	{
++		persistentUpdate = false;
++		FlxG.sound.play(Paths.sound('cancelMenu'));
++		MusicBeatState.switchState(new MainMenuState());
++	}
++
++	function openModifiers():Void
++	{
++		persistentUpdate = false;
++		openSubState(new GameplayChangersSubstate());
++	}
++
++	function openReset():Void
++	{
++		var e:NyxEntry = currentEntry();
++		if (e == null) return;
++
++		persistentUpdate = false;
++		openSubState(new ResetScoreSubState(e.scoreKey(), curDifficulty, e.iconName()));
++		FlxG.sound.play(Paths.sound('scrollMenu'));
++	}
++
++	override function closeSubState()
++	{
++		persistentUpdate = true;
++		FlxG.inputs.reset();
++		super.closeSubState();
++		if (hasSongs)
++		{
++			refreshDifficulty(); // the score may have been reset
++			lerpScore = intendedScore;
++			lastShownScore = -1;
++		}
++	}
++
++	// ------------------------------------------------------------------------------------------
++	// Update
++	// ------------------------------------------------------------------------------------------
++
++	override function update(elapsed:Float)
++	{
++		time += elapsed;
++
++		if (!hasSongs)
++		{
++			updateEmpty(elapsed);
++			super.update(elapsed);
++			return;
++		}
++
++		if (FlxG.sound.music != null && !previewing && FlxG.sound.music.volume < 0.7)
++			FlxG.sound.music.volume += 0.5 * elapsed;
++
++		handleTouch(elapsed);
++		handleKeys(elapsed);
++
++		updateList(elapsed);
++		updateVisuals(elapsed);
++		updateScore(elapsed);
++
++		if (!settled)
++		{
++			settleTimer -= elapsed;
++			if (settleTimer <= 0 && !tDrag)
++			{
++				settled = true;
++				onSettled();
++			}
++		}
++
++		super.update(elapsed);
++	}
++
++	function updateEmpty(elapsed:Float):Void
++	{
++		grid.x = -((time * 14) % 60);
++		grid.y = -((time * 8) % 60);
++
++		if (TouchUtil.justReleased)
++			onTap(tStartX, tStartY);
++		if (TouchUtil.justPressed && TouchUtil.input != null)
++		{
++			tStartX = TouchUtil.input.screenX;
++			tStartY = TouchUtil.input.screenY;
++		}
++
++		if (controls.BACK #if android || FlxG.android.justReleased.BACK #end)
++			exitToMenu();
++	}
++
++	function handleTouch(elapsed:Float):Void
++	{
++		var inp = TouchUtil.input;
++
++		if (TouchUtil.justPressed && inp != null)
++		{
++			tDown = true;
++			tDrag = false;
++			tStartX = inp.screenX;
++			tStartY = inp.screenY;
++			tLastY = tStartY;
++			tVel = 0;
++			tOnList = tStartX >= listX - 30 && tStartX <= FlxG.width - rightW + 30 && tStartY > topH && tStartY < FlxG.height - botH;
++		}
++
++		if (tDown && TouchUtil.pressed && inp != null)
++		{
++			var sy:Float = inp.screenY;
++			if (tOnList)
++			{
++				if (!tDrag && Math.abs(sy - tStartY) > 12)
++					tDrag = true;
++
++				if (tDrag)
++				{
++					var dy:Float = sy - tLastY;
++					targetY -= dy;
++					targetY = FlxMath.bound(targetY, entryY[0], entryY[entryY.length - 1]);
++					scrollY = targetY;
++					if (elapsed > 0) tVel = FlxMath.lerp(tVel, dy / elapsed, 0.4);
++
++					var near:Int = nearestSelectable(scrollY);
++					if (near != curSelected) select(near, true, false);
++				}
++			}
++			tLastY = sy;
++		}
++
++		if (tDown && (TouchUtil.justReleased || !TouchUtil.pressed))
++		{
++			tDown = false;
++			if (tDrag)
++			{
++				// a little inertia and then snap to the closest song
++				var projected:Float = FlxMath.bound(targetY - tVel * 0.18, entryY[0], entryY[entryY.length - 1]);
++				select(nearestSelectable(projected), false, true);
++				tDrag = false;
++			}
++			else
++			{
++				onTap(tStartX, tStartY);
++			}
++		}
++	}
++
++	function onTap(px:Float, py:Float):Void
++	{
++		if (errorBG != null && errorBG.visible)
++		{
++			hideError();
++			return;
++		}
++
++		for (h in hits)
++		{
++			if (h.enabled != null && !h.enabled()) continue;
++			if (px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h)
++			{
++				h.cb();
++				return;
++			}
++		}
++
++		if (!hasSongs) return;
++
++		for (cap in pool)
++		{
++			if (!cap.hits(px, py)) continue;
++
++			if (cap.entry.selectable)
++			{
++				if (cap.entryIndex == curSelected)
++					startSong();
++				else
++					select(cap.entryIndex, true, true);
++			}
++			else
++			{
++				select(nextSelectable(cap.entryIndex, 1), true, true);
++			}
++			return;
++		}
++	}
++
++	function handleKeys(elapsed:Float):Void
++	{
++		if (controls.UI_UP_P)
++		{
++			moveSelection(-1);
++			holdTime = 0;
++		}
++		if (controls.UI_DOWN_P)
++		{
++			moveSelection(1);
++			holdTime = 0;
++		}
++		if (controls.UI_DOWN || controls.UI_UP)
++		{
++			var last:Int = Math.floor((holdTime - 0.5) * 10);
++			holdTime += elapsed;
++			var now:Int = Math.floor((holdTime - 0.5) * 10);
++			if (holdTime > 0.5 && now - last > 0)
++				moveSelection(controls.UI_UP ? -1 : 1);
++		}
++
++		if (FlxG.mouse.wheel != 0)
++			moveSelection(FlxG.mouse.wheel > 0 ? -1 : 1);
++
++		if (controls.UI_LEFT_P) changeDifficulty(-1);
++		else if (controls.UI_RIGHT_P) changeDifficulty(1);
++
++		if (FlxG.keys.justPressed.Q) changeMix(-1);
++		else if (FlxG.keys.justPressed.E) changeMix(1);
++		if (FlxG.keys.justPressed.PAGEUP) jumpSection(-1);
++		else if (FlxG.keys.justPressed.PAGEDOWN) jumpSection(1);
++		if (FlxG.keys.justPressed.TAB) openCharSelect();
++
++		if (controls.ACCEPT) startSong();
++		else if (FlxG.keys.justPressed.CONTROL) openModifiers();
++		else if (controls.RESET) openReset();
++
++		if (controls.BACK #if android || FlxG.android.justReleased.BACK #end)
++		{
++			if (errorBG.visible) hideError();
++			else exitToMenu();
++		}
++	}
++
++	function updateList(elapsed:Float):Void
++	{
++		if (!tDrag)
++			scrollY = FlxMath.lerp(targetY, scrollY, Math.exp(-elapsed * 12));
++
++		var viewHalf:Float = (FlxG.height - topH - botH) / 2 + 60;
++		var topEdge:Float = scrollY - viewHalf;
++		var bottomEdge:Float = scrollY + viewHalf;
++		var n:Int = entries.length;
++
++		while (firstVisible > 0 && entryY[firstVisible] > topEdge) firstVisible--;
++		while (firstVisible < n - 1 && entryY[firstVisible] < topEdge) firstVisible++;
++
++		var slot:Int = 0;
++		var i:Int = firstVisible;
++		while (i < n && entryY[i] <= bottomEdge && slot < pool.length)
++		{
++			var cap:NyxCapsule = pool[slot];
++			var e:NyxEntry = entries[i];
++			var isSong:Bool = e.kind == NyxEntry.SONG;
++			var rowH:Float = isSong ? capH : 34;
++
++			var cy:Float = centerY + (entryY[i] - scrollY);
++			var norm:Float = Math.abs(cy - centerY) / ((FlxG.height - topH - botH) / 2);
++			var sel:Bool = i == curSelected;
++
++			// first place it where it is, then bind (the icon is placed relative to the capsule)
++			var wantX:Float = listX + norm * norm * 60 + (sel ? -26 : 0);
++			cap.selectShift = FlxMath.lerp(wantX, cap.selectShift, Math.exp(-elapsed * 14));
++			if (cap.entryIndex != i) cap.selectShift = wantX;
++
++			cap.setPosition(cap.selectShift, cy - rowH / 2);
++			if (cap.entryIndex != i)
++				cap.bind(e, i);
++
++			cap.setSelected(sel);
++			cap.setFade(sel ? 1 : Math.max(0.25, 1 - norm * 0.6));
++			cap.visible = true;
++
++			slot++;
++			i++;
++		}
++
++		for (s in slot...pool.length)
++		{
++			if (pool[s].entryIndex != -1) pool[s].unbind();
++			pool[s].visible = false;
++		}
++	}
++
++	function updateVisuals(elapsed:Float):Void
++	{
++		grid.x = -((time * 14) % 60);
++		grid.y = -((time * 8) % 60);
++
++		accent = FlxColor.interpolate(accent, accentTarget, 1 - Math.exp(-elapsed * 5));
++		applyAccent(accent);
++
++		var pulse:Float = (time * 0.9) % 1;
++		ring.scale.set(1 + pulse * 0.25, 1 + pulse * 0.25);
++		ring.alpha = 1 - pulse;
++
++		danceTimer -= elapsed;
++		if (danceTimer <= 0)
++		{
++			danceTimer = 0.6;
++			if (charSprite != null) charSprite.dance();
++		}
++	}
++
++	function updateScore(elapsed:Float):Void
++	{
++		lerpScore = FlxMath.lerp(intendedScore, lerpScore, Math.exp(-elapsed * 20));
++		if (Math.abs(lerpScore - intendedScore) < 1) lerpScore = intendedScore;
++		lerpRating = FlxMath.lerp(intendedRating, lerpRating, Math.exp(-elapsed * 12));
++		if (Math.abs(lerpRating - intendedRating) <= 0.001) lerpRating = intendedRating;
++
++		var shown:Int = Math.round(lerpScore);
++		if (shown == lastShownScore) return;
++		lastShownScore = shown;
++
++		var str:String = Std.string(shown);
++		while (str.length < 7) str = '0' + str;
++		if (str.length > 7) str = str.substr(str.length - 7);
++		var started:Bool = false;
++		for (i in 0...7)
++		{
++			var ch:String = str.charAt(i);
++			if (ch != '0') started = true;
++			scoreDigits[i].text = ch;
++			scoreDigits[i].alpha = (started || i == 6) ? 1 : 0.3;
++		}
++		clearedText.text = 'CLEARED ' + CoolUtil.floorDecimal(lerpRating * 100, 2) + '%';
++	}
++
++	override function destroy():Void
++	{
++		super.destroy();
++
++		FlxG.autoPause = ClientPrefs.data.autoPause;
++		if (previewing && !stopMusicPlay)
++		{
++			Mods.loadTopMod();
++			FlxG.sound.playMusic(Paths.music('freakyMenu'));
++		}
++		else if (!stopMusicPlay && FlxG.sound.music != null && !FlxG.sound.music.playing)
++		{
++			FlxG.sound.playMusic(Paths.music('freakyMenu'));
++		}
++	}
++}
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/states/PlayState.hx NyxenEngine-Mobile-main/source/states/PlayState.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/states/PlayState.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/states/PlayState.hx	2026-12-04 06:08:45.589655646 +0000
+@@ -2445,7 +2445,7 @@
+ 			#if !switch
+ 			var percent:Float = ratingPercent;
+ 			if(Math.isNaN(percent)) percent = 0;
+-			Highscore.saveScore(Song.loadedSongName, songScore, storyDifficulty, percent);
++			Highscore.saveScore(Song.scoreKey ?? Song.loadedSongName, songScore, storyDifficulty, percent);
+ 			#end
+ 			playbackRate = 1;
+ 
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/states/TitleState.hx NyxenEngine-Mobile-main/source/states/TitleState.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/states/TitleState.hx	2026-11-19 15:02:51.000000000 +0000
++++ NyxenEngine-Mobile-main/source/states/TitleState.hx	2026-11-26 19:27:49.003579139 +0000
+@@ -140,7 +140,7 @@
+ 		#if TITLE_SCREEN_EASTER_EGG easterEggData(); #end
+ 		Conductor.bpm = musicBPM;
+ 
+-		logoBl = new FlxSprite(logoPosition.x, logoPosition.y);
++		logoBl = new FlxSprite(logoPosition.x + FullScreenScaleMode.centerOffsetX, logoPosition.y); // centerOffsetX = widescreen
+ 		logoBl.frames = Paths.getSparrowAtlas('logoBumpin');
+ 		logoBl.antialiasing = ClientPrefs.data.antialiasing;
+ 
+@@ -148,7 +148,7 @@
+ 		logoBl.animation.play('bump');
+ 		logoBl.updateHitbox();
+ 
+-		gfDance = new FlxSprite(gfPosition.x, gfPosition.y);
++		gfDance = new FlxSprite(gfPosition.x + FullScreenScaleMode.centerOffsetX, gfPosition.y);
+ 		gfDance.antialiasing = ClientPrefs.data.antialiasing;
+ 		
+ 		if(ClientPrefs.data.shaders)
+@@ -173,7 +173,7 @@
+ 
+ 
+ 		var animFrames:Array<FlxFrame> = [];
+-		titleText = new FlxSprite(enterPosition.x, enterPosition.y);
++		titleText = new FlxSprite(enterPosition.x + FullScreenScaleMode.centerOffsetX, enterPosition.y);
+ 		titleText.frames = Paths.getSparrowAtlas('titleEnter');
+ 		@:privateAccess
+ 		{
+diff -ruN /tmp/orig/NyxenEngine-Mobile-main/source/substates/NyxCharSelectSubState.hx NyxenEngine-Mobile-main/source/substates/NyxCharSelectSubState.hx
+--- /tmp/orig/NyxenEngine-Mobile-main/source/substates/NyxCharSelectSubState.hx	1970-01-01 00:00:00.000000000 +0000
++++ NyxenEngine-Mobile-main/source/substates/NyxCharSelectSubState.hx	2026-12-04 06:14:23.375201500 +0000
+@@ -0,0 +1,226 @@
++package substates;
++
++import backend.NyxFreeplayData.NyxPlayable;
++
++import objects.HealthIcon;
++import objects.NyxTheme;
++
++import flixel.graphics.FlxGraphic;
++
++/**
++ * Character picker of the Nyx Freeplay. Touch (tap / swipe) and keyboard / controller.
++ * The first card is "DEFAULT" (the character of the chart).
++ */
++class NyxCharSelectSubState extends MusicBeatSubstate
++{
++	static inline var CARD_W:Int = 170;
++	static inline var CARD_H:Int = 118;
++	static inline var GAP:Int = 14;
++
++	var items:Array<{name:String, label:String, icon:String}> = [];
++	var cards:Array<FlxSpriteGroup> = [];
++	var panels:Array<FlxSprite> = [];
++	var onPick:String->Void;
++
++	var cols:Int;
++	var gridX:Float;
++	var gridTop:Float = 74;
++	var viewH:Float;
++	var scroll:Float = 0;
++	var maxScroll:Float = 0;
++	var sel:Int = 0;
++	var current:Int = 0;
++
++	var normalG:FlxGraphic;
++	var selectedG:FlxGraphic;
++
++	var tDown:Bool = false;
++	var tDrag:Bool = false;
++	var tStartX:Float = 0;
++	var tStartY:Float = 0;
++	var tLastY:Float = 0;
++
++	public function new(chars:Array<NyxPlayable>, currentName:String, onPick:String->Void)
++	{
++		super();
++		this.onPick = onPick;
++
++		items.push({name: null, label: 'DEFAULT', icon: 'face'});
++		for (c in chars)
++			items.push({name: c.name, label: c.name.toUpperCase(), icon: c.icon});
++
++		for (i in 0...items.length)
++			if (items[i].name == currentName) current = i;
++		sel = current;
++	}
++
++	override function create()
++	{
++		super.create();
++
++		var W:Float = FlxG.width;
++		var H:Float = FlxG.height;
++		var notch:Float = FullScreenScaleMode.gameNotchSize.x;
++		viewH = H - gridTop - 16;
++
++		var dim:FlxSprite = NyxTheme.rect(0, 0, Std.int(W), Std.int(H), 0xF2040610);
++		add(dim);
++
++		normalG = NyxTheme.poly('nyx_charcard_n', CARD_W, CARD_H, 22, NyxTheme.PANEL, 0xFF2B3B66, 2);
++		selectedG = NyxTheme.poly('nyx_charcard_s', CARD_W, CARD_H, 22, NyxTheme.PANEL_LIGHT, NyxTheme.CYAN, 3);
++
++		cols = Std.int(Math.max(2, Math.floor((W - 60 - notch * 2 + GAP) / (CARD_W + GAP))));
++		gridX = (W - (cols * (CARD_W + GAP) - GAP)) / 2;
++
++		for (i in 0...items.length)
++		{
++			var card:FlxSpriteGroup = new FlxSpriteGroup();
++			card.scrollFactor.set();
++
++			var panel:FlxSprite = new FlxSprite(0, 0, normalG);
++			panel.scrollFactor.set();
++			card.add(panel);
++			panels.push(panel);
++
++			var icon:HealthIcon = new HealthIcon(items[i].icon, false, false);
++			icon.scale.set(0.55, 0.55);
++			icon.updateHitbox();
++			icon.setPosition(CARD_W / 2 - icon.width / 2, 12 + (66 - icon.height) / 2);
++			card.add(icon);
++
++			var label:FlxText = NyxTheme.text(4, CARD_H - 32, CARD_W - 8, items[i].label, items[i].label.length > 12 ? 14 : 20, i == current ? NyxTheme.CYAN : NyxTheme.TEXT, CENTER);
++			card.add(label);
++
++			cards.push(card);
++			add(card);
++		}
++
++		var rows:Int = Math.ceil(items.length / cols);
++		maxScroll = Math.max(0, rows * (CARD_H + GAP) - GAP - viewH);
++		ensureVisible();
++		layoutCards();
++		refreshSelection();
++
++		// header (covers the cards that scroll under it)
++		add(NyxTheme.rect(0, 0, Std.int(W), Std.int(gridTop - 8), 0xFF050810));
++		var line:FlxSprite = NyxTheme.rect(0, gridTop - 10, Std.int(W), 2, NyxTheme.CYAN);
++		add(line);
++		add(NyxTheme.text(70 + notch, 12, W - 140, 'SELECT CHARACTER', 38, NyxTheme.TEXT));
++		var back:FlxSprite = NyxTheme.button(46, 40, 12 + notch, 12);
++		add(back);
++		add(NyxTheme.text(12 + notch, 16, 46, '<', 28, NyxTheme.TEXT, CENTER));
++	}
++
++	function layoutCards():Void
++	{
++		for (i in 0...cards.length)
++		{
++			var col:Int = i % cols;
++			var row:Int = Std.int(i / cols);
++			cards[i].setPosition(gridX + col * (CARD_W + GAP), gridTop + row * (CARD_H + GAP) - scroll);
++		}
++	}
++
++	function refreshSelection():Void
++	{
++		for (i in 0...panels.length)
++			panels[i].loadGraphic(i == sel ? selectedG : normalG);
++	}
++
++	function ensureVisible():Void
++	{
++		var row:Int = Std.int(sel / cols);
++		var top:Float = row * (CARD_H + GAP);
++		if (top < scroll) scroll = top;
++		else if (top + CARD_H > scroll + viewH) scroll = top + CARD_H - viewH;
++		scroll = FlxMath.bound(scroll, 0, maxScroll);
++	}
++
++	function move(delta:Int):Void
++	{
++		var next:Int = Std.int(FlxMath.bound(sel + delta, 0, items.length - 1));
++		if (next == sel) return;
++		sel = next;
++		FlxG.sound.play(Paths.sound('scrollMenu'), 0.4);
++		ensureVisible();
++		layoutCards();
++		refreshSelection();
++	}
++
++	function pick(index:Int):Void
++	{
++		FlxG.sound.play(Paths.sound('confirmMenu'), 0.6);
++		if (onPick != null) onPick(items[index].name);
++		close();
++	}
++
++	override function update(elapsed:Float)
++	{
++		super.update(elapsed);
++
++		if (controls.UI_LEFT_P) move(-1);
++		if (controls.UI_RIGHT_P) move(1);
++		if (controls.UI_UP_P) move(-cols);
++		if (controls.UI_DOWN_P) move(cols);
++		if (controls.ACCEPT) pick(sel);
++		if (controls.BACK #if android || FlxG.android.justReleased.BACK #end)
++		{
++			FlxG.sound.play(Paths.sound('cancelMenu'));
++			close();
++			return;
++		}
++
++		var inp = TouchUtil.input;
++		if (TouchUtil.justPressed && inp != null)
++		{
++			tDown = true;
++			tDrag = false;
++			tStartX = inp.screenX;
++			tStartY = inp.screenY;
++			tLastY = tStartY;
++		}
++
++		if (tDown && TouchUtil.pressed && inp != null)
++		{
++			if (!tDrag && Math.abs(inp.screenY - tStartY) > 12)
++				tDrag = true;
++			if (tDrag)
++			{
++				scroll = FlxMath.bound(scroll - (inp.screenY - tLastY), 0, maxScroll);
++				layoutCards();
++			}
++			tLastY = inp.screenY;
++		}
++
++		if (tDown && (TouchUtil.justReleased || !TouchUtil.pressed))
++		{
++			tDown = false;
++			if (!tDrag) onTap(tStartX, tStartY);
++			tDrag = false;
++		}
++	}
++
++	function onTap(px:Float, py:Float):Void
++	{
++		// back button
++		var notch:Float = FullScreenScaleMode.gameNotchSize.x;
++		if (px >= 12 + notch && px <= 58 + notch && py >= 12 && py <= 52)
++		{
++			FlxG.sound.play(Paths.sound('cancelMenu'));
++			close();
++			return;
++		}
++
++		if (py < gridTop - 8) return;
++
++		for (i in 0...cards.length)
++		{
++			var c:FlxSpriteGroup = cards[i];
++			if (px >= c.x && px <= c.x + CARD_W && py >= c.y && py <= c.y + CARD_H)
++			{
++				pick(i);
++				return;
++			}
++		}
++	}
++}
