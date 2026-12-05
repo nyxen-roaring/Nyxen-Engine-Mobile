@@ -52,8 +52,19 @@ class FreeplayState extends MusicBeatState
 
 	var player:MusicPlayer;
 
+	var redirected:Bool = false;
+
 	override function create()
 	{
+		// Nyx Freeplay replaces this one (can be turned off in Mobile Settings)
+		if(ClientPrefs.data.nyxFreeplay)
+		{
+			redirected = true;
+			stopMusicPlay = true; // keep the menu music, the new state handles it
+			FlxG.switchState(new NyxFreeplayState());
+			return;
+		}
+
 		//Paths.clearStoredMemory();
 		//Paths.clearUnusedMemory();
 		
@@ -226,7 +237,7 @@ class FreeplayState extends MusicBeatState
 	var stopMusicPlay:Bool = false;
 	override function update(elapsed:Float)
 	{
-		if(WeekData.weeksList.length < 1)
+		if(redirected || WeekData.weeksList.length < 1)
 			return;
 
 		if (FlxG.sound.music.volume < 0.7)
