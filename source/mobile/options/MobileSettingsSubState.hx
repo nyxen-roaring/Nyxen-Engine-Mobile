@@ -12,6 +12,12 @@ class MobileSettingsSubState extends BaseOptionsMenu
 		title = Language.getPhrase('mobile_menu', 'Mobile Settings');
 		rpcTitle = 'Mobile Settings Menu';
 
+		var option:Option = new Option('Nyx Freeplay',
+			'Uses the new futuristic freeplay (mixes, character select, mod separators).\nTurn it off to go back to the classic one.',
+			'nyxFreeplay',
+			BOOL);
+		addOption(option);
+
 		#if mobile
 		var option:Option = new Option('Widescreen',
 			'Fills the whole screen like V-Slice instead of leaving black bars on wide phones.\nIt gets applied when you leave the options menu.',
