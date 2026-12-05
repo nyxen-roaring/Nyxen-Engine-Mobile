@@ -11,6 +11,7 @@ import states.TitleState;
 @:structInit class SaveVariables {
 	// mobile stuff
 	public var wideScreen:Bool = true;
+	public var nyxFreeplay:Bool = true;
 	public var controlMode:String = 'HITBOX';
 	public var padAlpha:Float = 0.6;
 	public var controlAlpha:Float = 0.6;

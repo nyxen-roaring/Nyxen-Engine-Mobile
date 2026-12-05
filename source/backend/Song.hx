@@ -121,11 +121,14 @@ class Song
 
 	public static var chartPath:String;
 	public static var loadedSongName:String;
+	/** Optional key used ONLY to save the score (Nyx Freeplay mixes). null = use loadedSongName. */
+	public static var scoreKey:String = null;
 	public static function loadFromJson(jsonInput:String, ?folder:String):SwagSong
 	{
 		if(folder == null) folder = jsonInput;
 		PlayState.SONG = getChart(jsonInput, folder);
 		loadedSongName = folder;
+		scoreKey = null;
 		chartPath = _lastPath;
 		#if windows
 		// prevent any saving errors by fixing the path on Windows (being the only OS to ever use backslashes instead of forward slashes for paths)
